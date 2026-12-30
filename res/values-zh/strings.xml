@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">A8++_MassiveRace</string>
+    <string name="xposed_description">A8++ 千车大赛事引擎控制台：渲染/轨道/物理/LOD/HUD/交通参数调节、快速比赛改参 &amp; 一键强退重启</string>
+</resources>
