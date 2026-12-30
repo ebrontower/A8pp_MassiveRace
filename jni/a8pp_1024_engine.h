@@ -50,6 +50,7 @@ static constexpr uint64_t OFF_GAMEMODE_MISSIONS        = 0x00a459b8; // GameMode
 static constexpr uintptr_t OFF_QUEUE = 0x9ee640, OFF_GRADE = 0x9ecbf8;
 static constexpr uintptr_t OFF_BIKE_VT = 0x27817d8, OFF_VISUAL = 0x4401e8;
 static constexpr uintptr_t OFF_SCENE_VT    = 0x0289f018; // Scene (+0xA0 RenderPass 0x1bc5f98)
+static constexpr uint64_t  OFF_SCENE_RENDER_PASS       = 0x01bc5f98; // jet::Scene::RenderPass(scene, passId) — also tail-called by A8Scene::RenderPass (0x131ef70)!
 static constexpr uintptr_t OFF_RENDERER_VT = 0x028a0278; // Renderer (+0x150 SubmitMesh 0x1c00f9c, +0x158 FlushQueues 0x1c007ac)
 static constexpr uint64_t  OFF_MODEL_RENDER            = 0x01bbd39c; // Model::Render(model)
 static constexpr uint64_t  OFF_VEC_PTR_PUSH_BACK       = 0x01c1f3e4; // vector<RenderItem*>::push_back(vec, item*)
@@ -313,6 +314,7 @@ static int      g_last_lod1_cnt    = 0;
 static int      g_last_lod2_cnt    = 0;
 static int      g_last_lodlow_cnt  = 0;
 static int      g_last_fade_cnt    = 0;
+static uint32_t g_fade_sub_cnt     = 0;
 static uint32_t g_fade_draw_cnt    = 0;
 static int      g_last_sec_cand[4] = {};
 static int      g_last_sec_sel[4]  = {};
@@ -321,7 +323,7 @@ static int      g_last_sec_sel[4]  = {};
 // Rail Car Smooth Proximity Fade State (Game Thread -> Render Thread)
 //  - Main thread tags fading Model*s (stamped O(1) clear per frame), routes
 //    their RenderItem*s to the back-to-front Transparent Queue (+0x3400), and
-//    publishes (RenderItem*, alpha) into a wait-free 512x8 set-associative table.
+//    publishes (RenderItem*, alpha) into a wait-free 1024x8 set-associative table.
 //  - Render thread pops alpha in DrawRenderItem and renders a clean 2-pass
 //    depth-prepass + GL_CONSTANT_ALPHA blend via the engine's own GLContext cache.
 // ============================================================================
@@ -330,12 +332,12 @@ struct ModelFadeEntry {
     uint32_t stamp;
     float    alpha;
 };
-static constexpr uint32_t FADE_MODEL_CAP  = 1024u; // power of 2
+static constexpr uint32_t FADE_MODEL_CAP  = 4096u; // power of 2 (supports 2048 simultaneous fading cars+riders)
 static ModelFadeEntry     g_fade_model_tab[FADE_MODEL_CAP];
 static uint32_t           g_fade_model_stamp  = 1u;
 static int                g_fade_model_active = 0;
 
-static constexpr uint32_t FADE_ITEM_BUCKETS = 512u; // 512 x 8 = 4096 slots (1 cache line per bucket)
+static constexpr uint32_t FADE_ITEM_BUCKETS = 1024u; // 1024 x 8 = 8192 slots (1 cache line per bucket)
 static constexpr uint32_t FADE_ITEM_WAYS    = 8u;
 static constexpr uint64_t FADE_PTR_MASK     = 0x0000FFFFFFFFFFFFULL;
 static uint64_t           g_fade_item_tab[FADE_ITEM_BUCKETS * FADE_ITEM_WAYS];
@@ -3918,10 +3920,11 @@ static void log_render_frame(uint64_t now) {
         float gl_fq  = g_prof_rflush_us * inv_f;
         float gl_fl  = gl_ms - gl_q;
         if (gl_fl < 0.0f) gl_fl = 0.0f;
+        uint32_t fade_subs  = __atomic_exchange_n(&g_fade_sub_cnt,  0u, __ATOMIC_RELAXED);
         uint32_t fade_draws = __atomic_exchange_n(&g_fade_draw_cnt, 0u, __ATOMIC_RELAXED);
-        ENG_DIAG("Perf1024: realFps=%.1f simHz=%.1f inQueue=%d rendered=%d emaMs=%.1f vis=%d/%d far=%d fade(%d/%u) sec(%d/%d/%d/%d->%d/%d/%d/%d) lod(1=%d,2=%d,low=%d) phys=%d(%dHz) rail=%d parked=%d hidP=%d | frameMs(upd=%.1f[vis=%.1f f8=%.1f e0=%.1f fx=%.1f post=%.1f phys=%.1f bt=%.1f tp=%.1f] visU=%.1f gm=%.1f(gmr=%.1f sc=%.1f ai=%.1f) gl=%.1f[q=%.1f sel=%.1f cr=%.1f tw=%.1f lm=%.1f fl=%.1f(rp=%.1f fq=%.1f)] swap=%.1f) updT=%u skip=%u ent=%zu traf=%d(p=%d)/%d glF=%u/%u/%u/%u elapsed=%ums maxDt=%u repark=%u spread=%u overload(rail=%u native=%u) infVis(sw=%u df=%u) elimFix(blk=%u cln=%u) sys(rss=%dMB tex=%d mdl=%d mhz=%d)",
+        ENG_DIAG("Perf1024: realFps=%.1f simHz=%.1f inQueue=%d rendered=%d emaMs=%.1f vis=%d/%d far=%d fade(%d/%u/%u) sec(%d/%d/%d/%d->%d/%d/%d/%d) lod(1=%d,2=%d,low=%d) phys=%d(%dHz) rail=%d parked=%d hidP=%d | frameMs(upd=%.1f[vis=%.1f f8=%.1f e0=%.1f fx=%.1f post=%.1f phys=%.1f bt=%.1f tp=%.1f] visU=%.1f gm=%.1f(gmr=%.1f sc=%.1f ai=%.1f) gl=%.1f[q=%.1f sel=%.1f cr=%.1f tw=%.1f lm=%.1f fl=%.1f(rp=%.1f fq=%.1f)] swap=%.1f) updT=%u skip=%u ent=%zu traf=%d(p=%d)/%d glF=%u/%u/%u/%u elapsed=%ums maxDt=%u repark=%u spread=%u overload(rail=%u native=%u) infVis(sw=%u df=%u) elimFix(blk=%u cln=%u) sys(rss=%dMB tex=%d mdl=%d mhz=%d)",
                  fps, sim_hz, g_in_queue, g_rendered, g_ema_frame_ms, g_last_vis_cnt, max_vis, g_last_far_cnt,
-                 g_last_fade_cnt, fade_draws,
+                 g_last_fade_cnt, fade_subs, fade_draws,
                  g_last_sec_cand[0], g_last_sec_cand[1], g_last_sec_cand[2], g_last_sec_cand[3],
                  g_last_sec_sel[0], g_last_sec_sel[1], g_last_sec_sel[2], g_last_sec_sel[3],
                  g_last_lod1_cnt, g_last_lod2_cnt, g_last_lodlow_cnt,
@@ -4097,6 +4100,7 @@ static uint32_t hook_RendererSubmitMesh(void* rend, void* geomInfo, void* render
             if (item) {
                 *(uint16_t*)((char*)item + 0xc4) = 1u;
                 fade_item_put(item, alpha);
+                __atomic_fetch_add(&g_fade_sub_cnt, 1u, __ATOMIC_RELAXED);
             }
         }
     }
@@ -4113,6 +4117,7 @@ static uint32_t hook_RendererSubmitMesh(void* rend, void* geomInfo, void* render
             if (!item) continue;
             *(uint16_t*)((char*)item + 0xc4) = 1u;
             fade_item_put(item, alpha);
+            __atomic_fetch_add(&g_fade_sub_cnt, 1u, __ATOMIC_RELAXED);
             uintptr_t te = *(uintptr_t*)((char*)rend + 0x3408);
             uintptr_t tc = *(uintptr_t*)((char*)rend + 0x3410);
             if (te < tc) {
@@ -7026,9 +7031,8 @@ static EngineHookStatus install_all(uintptr_t base) {
         a8hook::install_mid(base + 0x9ed4a4, a8_decide, a8_decide_end, (uintptr_t)road_path, 0);
     bool para = *(uint32_t*)(base + 0x9ef334) == 0x3958c668u &&
         a8hook::install_mid(base + 0x9ef334, a8_decide, a8_decide_end, (uintptr_t)paraboloid_path, 0);
-    bool rPass = (*(uintptr_t*)(base + OFF_SCENE_VT + 0xa0) == base + 0x1bc5f98) &&
-        a8hook::patch_vtable_slot(base + OFF_SCENE_VT, 0xa0,
-                                  (void*)hook_SceneRenderPass, (void**)&orig_SceneRenderPass);
+    bool rPass = a8hook::install_hook((void*)(base + OFF_SCENE_RENDER_PASS),
+                                      (void*)hook_SceneRenderPass, (void**)&orig_SceneRenderPass);
     bool rFlsh = a8hook::patch_vtable_slot(base + OFF_RENDERER_VT, 0x158,
                                            (void*)hook_RendererFlush, (void**)&orig_RendererFlush);
     bool rSubm = (*(uintptr_t*)(base + OFF_RENDERER_VT + 0x150) == base + 0x1c00f9c) &&
