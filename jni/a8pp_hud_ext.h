@@ -427,6 +427,7 @@ static FnUpdateHudVis orig_UpdateHudVis = nullptr;
 
 static constexpr int MAX_HUD_VISIBLE_CAP = 64;
 static bool (*g_hud_car_visible)(void*);
+static void (*g_hud_sync_pose)(void*, char*);
 static bool (*g_large_race)();
 static void (*orig_DrawFlying)(void*);
 static void (*orig_DrawTransform)(void*, const void*);
@@ -585,6 +586,7 @@ static void hook_DrawFlying(void* gmr) {
         char* it = m.item;
         if (*(void**)rec != m.racer || *(void**)(rec+8) != it || !*(void**)(rec+0x18) ||
             !it[0x29] || !it[0x21] || it[0x28] || it[0x2b] || !g_hud_car_visible(m.racer)) continue;
+        if (g_hud_sync_pose) g_hud_sync_pose(m.racer, it);
         saved[n++] = {it, it[0x20], it[0x2c]};
         it[0x2c] = 1;
         // a68c6c never issues a ray for these entities. Only the near,

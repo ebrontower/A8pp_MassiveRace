@@ -105,8 +105,8 @@ struct EngineConfig {
     int32_t minimap_size_pct     = 100;   // [54] 50..250 (% on-screen minimap display size, both modes)
     int32_t minimap_max_dots     = 128;   // [55] 16..2048 (max AI opponent dots rendered on minimap)
 
-    // Group 12: Rail Car Smooth Proximity Fade
-    int32_t rail_fade_enabled    = 1;     // [56] 0..1 (fade rail cars smoothly between rail_fade_dist_m and rail_min_vis_m)
+    // Group 12: No-Collision Vehicle Smooth Proximity Fade (Rail AI, Invincible Physical AI, Ghost Traffic)
+    int32_t rail_fade_enabled    = 1;     // [56] 0..1 (fade no-collision vehicles smoothly between rail_fade_dist_m and rail_min_vis_m)
     int32_t rail_fade_dist_m     = 100;   // [57] 0..800 (always >= rail_min_vis_m; distance where fade begins)
 };
 

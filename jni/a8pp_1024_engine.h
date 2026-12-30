@@ -132,6 +132,8 @@ static constexpr uint64_t OFF_TRAFFIC_POOL_INIT_IMM    = 0x014a4d7c; // orr w1, 
 static constexpr uint64_t OFF_TRAFFIC_GEN_CALL         = 0x00afd290; // bl 0x14a52b4 (TrafficManager::GenerateAllNodes)
 static constexpr uint64_t OFF_TRAFFIC_UPDATE           = 0x014a5798; // TrafficManager::Update(self)
 static constexpr uint64_t OFF_TRAFFIC_CAR_SET_PHYS     = 0x0061c56c; // TrafficCar::SetPhysicsEnabled(car, bool enable)
+static constexpr uintptr_t OFF_TRAFFIC_CAR_VT          = 0x02794058; // TrafficCar primary vtable (+0xF0 Render = 0x0061b478)
+static constexpr uint64_t OFF_TRAFFIC_CAR_RENDER       = 0x0061b478; // TrafficCar::Render(car)
 static constexpr uint64_t OFF_TRAFFIC_UPDATE_NODE      = 0x0061fbe8; // TrafficPath::UpdateNode(path, node_payload)
 static constexpr uint64_t OFF_NITRO_FX_RENDER          = 0x0042ffe8; // NitroEffects::Render(self, level, isPlayer)
 static constexpr uint64_t OFF_EXHAUST_FX_RENDER        = 0x0042f16c; // ExhaustFireEffects::Render(self)
@@ -194,11 +196,9 @@ struct AiSlot {
     uint32_t tween_dur_ms;
     uint32_t tween_applied_tick;
     uint8_t  tween_valid;  // 0 = none, 1 = 1 sample, 2 = interpolating prev->curr
-    // 60Hz minimap (x, y) interpolation for ALL throttled rail cars (both VisibleRail & HiddenRail!)
-    float    map_prev_x;
-    float    map_prev_y;
-    float    map_curr_x;
-    float    map_curr_y;
+    // 60Hz 3D step interpolation for ALL throttled rail cars (minimap + overhead HUD markers + bikes!)
+    Vec3f    map_prev_pos;
+    Vec3f    map_curr_pos;
     uint32_t map_step_ms;
     uint32_t map_dur_ms;
     uint8_t  map_tween_valid; // 0 = 60Hz native, 1 = 1 sample, 2 = interpolating prev->curr
@@ -211,7 +211,8 @@ struct AiSlot {
     uint32_t smooth_ms;
     uint8_t  smooth_valid;
     uint8_t  rail_airborne;
-    float    fade_alpha;   // 1.0 = opaque fast path; (0.0, 1.0) = proximity-fading rail car
+    uint8_t  fade_nocoll;  // 1 once tracking distance fade in no-collision state (rail / invincible)
+    float    fade_alpha;   // 1.0 = opaque fast path; (0.0, 1.0) = proximity-fading no-collision vehicle
 };
 
 static constexpr int MAX_TRACKED_AI      = 2048;
@@ -314,8 +315,15 @@ static int      g_last_lod1_cnt    = 0;
 static int      g_last_lod2_cnt    = 0;
 static int      g_last_lodlow_cnt  = 0;
 static int      g_last_fade_cnt    = 0;
+static int      g_last_traf_fade_cnt = 0;
 static uint32_t g_fade_sub_cnt     = 0;
 static uint32_t g_fade_draw_cnt    = 0;
+static void*    g_fade_ref_racer   = nullptr;
+static Vec3f    g_fade_ref_pos     = {0.f, 0.f, 0.f};
+static bool     g_fade_ref_valid   = false;
+static bool     g_in_gamelevel_render = false;
+static uint64_t g_fade_last_ms     = 0;
+static float    g_fade_dt_sec      = 0.0167f;
 static int      g_last_sec_cand[4] = {};
 static int      g_last_sec_sel[4]  = {};
 
@@ -346,6 +354,57 @@ static int32_t            g_fade_item_live  = 0;
 static thread_local int32_t g_cur_render_pass   = -1;
 static thread_local float   g_submit_fade_alpha = 1.0f;
 static thread_local float   g_draw_fade_alpha   = 1.0f;
+
+struct EntityFadeState {
+    void*    entity;
+    float    alpha;
+    uint32_t stamp;
+    uint8_t  nocoll_locked;
+};
+static constexpr uint32_t TRAF_FADE_CAP  = 256u; // TrafficManager pool hard cap is 128
+static constexpr uint32_t SMALL_FADE_CAP = 128u; // Non-large race AI cap <= 64
+static EntityFadeState g_traf_fade_tab[TRAF_FADE_CAP];
+static EntityFadeState g_small_fade_tab[SMALL_FADE_CAP];
+
+static inline float compute_nocoll_fade_target(float d2, const EngineConfig& ec) {
+    if (!ec.rail_fade_enabled) return 1.0f;
+    const float min_m  = (float)ec.rail_min_vis_m;
+    const float fade_m = (float)ec.rail_fade_dist_m;
+    if (fade_m <= min_m) {
+        return (min_m > 0.0f && d2 <= min_m * min_m) ? 0.0f : 1.0f;
+    }
+    if (d2 <= min_m * min_m) return 0.0f;
+    if (d2 >= fade_m * fade_m) return 1.0f;
+    float d = sqrtf(d2);
+    float t = (d - min_m) / (fade_m - min_m);
+    float alpha = t * t * (3.0f - 2.0f * t);
+    return (alpha < 0.015f) ? 0.0f : alpha;
+}
+
+// Tracks distance fade with zero lag while in no-collision state, and smooths
+// discrete solid <-> no-collision state transitions (~200-250ms) to prevent pop-in/out.
+static inline float step_nocoll_fade(float prev_alpha, uint8_t& nocoll_locked,
+                                     bool cur_nocoll, float target, float dt_sec,
+                                     bool allow_down_ramp) {
+    if (!cur_nocoll) {
+        nocoll_locked = 0;
+        if (prev_alpha < 0.995f) {
+            float next = prev_alpha + dt_sec * 4.0f;
+            return (next >= 0.995f) ? 1.0f : next;
+        }
+        return 1.0f;
+    }
+    if (!nocoll_locked && allow_down_ramp && prev_alpha > target + 0.015f) {
+        float next = prev_alpha - dt_sec * 5.0f;
+        if (next <= target + 0.01f) {
+            nocoll_locked = 1;
+            return target;
+        }
+        return next;
+    }
+    nocoll_locked = 1;
+    return target;
+}
 
 static inline uint32_t fade_ptr_hash(const void* p) {
     uintptr_t x = (uintptr_t)p;
@@ -1758,6 +1817,12 @@ static void reset_race_state(bool restart = false) {
     g_in_queue = g_rendered = 0;
     g_queue_active = false;
     g_last_vis_cnt = g_last_far_cnt = g_last_lod1_cnt = g_last_lod2_cnt = g_last_lodlow_cnt = 0;
+    g_last_fade_cnt = g_last_traf_fade_cnt = 0;
+    g_fade_ref_racer = nullptr;
+    g_fade_ref_valid = false;
+    g_fade_last_ms = 0;
+    memset(g_traf_fade_tab, 0, sizeof(g_traf_fade_tab));
+    memset(g_small_fade_tab, 0, sizeof(g_small_fade_tab));
     memset(g_lods, 0, sizeof(g_lods));
     g_race_started     = false;
     g_player_finished  = false;
@@ -1983,6 +2048,13 @@ static inline bool racer_is_physical(const void* racer) {
            (*(const uint8_t*)((const char*)vehicle + 0x1f7)) == 0;
 }
 
+static inline bool racer_is_invulnerable(void* racer) {
+    if (!racer) return false;
+    void** vt = *(void***)racer;
+    if (!vt || !vt[0x4e8 / 8]) return false;
+    return ((bool(*)(void*))vt[0x4e8 / 8])(racer);
+}
+
 static void racer_force_disable_physics(void* racer) {
     if (!racer) return;
     if (*(uint8_t*)((char*)racer + 0x235) != 0) {
@@ -2154,6 +2226,72 @@ static bool hud_car_visible(void* racer) {
     const auto& a = g_ai[idx];
     return a.racer == racer && a.selected_for_render && a.rendered && a.in_frustum &&
            a.tier != SimTier::Parked && a.tier != SimTier::Finished;
+}
+
+static inline Quat4f hud_quat_nlerp(const Quat4f& q1, const Quat4f& q2_in, float alpha) {
+    Quat4f q2 = q2_in;
+    float dot = q1.x * q2.x + q1.y * q2.y + q1.z * q2.z + q1.w * q2.w;
+    if (dot < 0.0f) { q2.x = -q2.x; q2.y = -q2.y; q2.z = -q2.z; q2.w = -q2.w; }
+    float inv = 1.0f - alpha;
+    Quat4f r{q1.x * inv + q2.x * alpha, q1.y * inv + q2.y * alpha,
+             q1.z * inv + q2.z * alpha, q1.w * inv + q2.w * alpha};
+    float len = sqrtf(r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w);
+    if (len > 1e-5f && isfinite(len)) {
+        float s = 1.0f / len;
+        return {r.x * s, r.y * s, r.z * s, r.w * s};
+    }
+    return q2_in;
+}
+
+// Computes 60Hz interpolated world pose for throttled distant AI (matches 3D model tween
+// pixel-for-pixel, with 3D step-tween fallback for bikes & step-tick pre-xform frames).
+static bool valid_pos(const Vec3f* p);
+static inline bool get_interpolated_ai_pose(const AiSlot& a, Vec3f& out_pos, Quat4f* out_rot, bool* has_rot) {
+    if (has_rot) *has_rot = false;
+    if (a.tween_valid == 2 && a.tween_dur_ms > 0u && !a.rail_stepped) {
+        int32_t el = (int32_t)(g_race_elapsed_ms - a.tween_step_ms);
+        float alpha = (el <= 0) ? 0.0f
+                    : ((uint32_t)el >= a.tween_dur_ms ? 1.0f : (float)el / (float)a.tween_dur_ms);
+        out_pos = {
+            a.tween_prev_pos.x + (a.tween_curr_pos.x - a.tween_prev_pos.x) * alpha,
+            a.tween_prev_pos.y + (a.tween_curr_pos.y - a.tween_prev_pos.y) * alpha,
+            a.tween_prev_pos.z + (a.tween_curr_pos.z - a.tween_prev_pos.z) * alpha
+        };
+        if (valid_pos(&out_pos)) {
+            if (out_rot) {
+                *out_rot = hud_quat_nlerp(a.tween_prev_rot, a.tween_curr_rot, alpha);
+                if (has_rot) *has_rot = true;
+            }
+            return true;
+        }
+    }
+    if (a.map_tween_valid == 2 && a.map_dur_ms > 0u) {
+        int32_t el = (int32_t)(g_race_elapsed_ms - a.map_step_ms);
+        float alpha = (el <= 0) ? 0.0f
+                    : ((uint32_t)el >= a.map_dur_ms ? 1.0f : (float)el / (float)a.map_dur_ms);
+        out_pos = {
+            a.map_prev_pos.x + (a.map_curr_pos.x - a.map_prev_pos.x) * alpha,
+            a.map_prev_pos.y + (a.map_curr_pos.y - a.map_prev_pos.y) * alpha,
+            a.map_prev_pos.z + (a.map_curr_pos.z - a.map_prev_pos.z) * alpha
+        };
+        if (valid_pos(&out_pos)) return true;
+    }
+    return false;
+}
+
+// Called from hook_DrawFlying right before rendering overhead markers so every drawn
+// marker is locked to the exact 60Hz interpolated 3D position after GameLevel::Render.
+static void hud_sync_marker_pose(void* racer, char* item) {
+    if (!racer || !item || g_in_restart) return;
+    int idx = find_by_racer(racer);
+    if (idx < 0) return;
+    Vec3f pos{};
+    Quat4f rot{};
+    bool has_rot = false;
+    if (get_interpolated_ai_pose(g_ai[idx], pos, &rot, &has_rot)) {
+        memcpy(item, &pos, 12);
+        if (has_rot) memcpy(item + 0x0c, &rot, 16);
+    }
 }
 
 // ============================================================================
@@ -3303,7 +3441,7 @@ static void hook_MinimapCollectDots(void* gmr, void* outVec) {
         // Use 60Hz interpolated position for ALL throttled rail cars (both VisibleRail & off-screen HiddenRail!)
         if (idx >= 0) {
             const auto& a = g_ai[idx];
-            if (a.tween_valid == 2 && a.tween_dur_ms > 0u) {
+            if (a.tween_valid == 2 && a.tween_dur_ms > 0u && !a.rail_stepped) {
                 int32_t el = (int32_t)(g_race_elapsed_ms - a.tween_step_ms);
                 float alpha = (el <= 0) ? 0.0f : ((uint32_t)el >= a.tween_dur_ms ? 1.0f : (float)el / (float)a.tween_dur_ms);
                 dot.x = a.tween_prev_pos.x + (a.tween_curr_pos.x - a.tween_prev_pos.x) * alpha;
@@ -3311,8 +3449,8 @@ static void hook_MinimapCollectDots(void* gmr, void* outVec) {
             } else if (a.map_tween_valid == 2 && a.map_dur_ms > 0u) {
                 int32_t el = (int32_t)(g_race_elapsed_ms - a.map_step_ms);
                 float alpha = (el <= 0) ? 0.0f : ((uint32_t)el >= a.map_dur_ms ? 1.0f : (float)el / (float)a.map_dur_ms);
-                dot.x = a.map_prev_x + (a.map_curr_x - a.map_prev_x) * alpha;
-                dot.y = a.map_prev_y + (a.map_curr_y - a.map_prev_y) * alpha;
+                dot.x = a.map_prev_pos.x + (a.map_curr_pos.x - a.map_prev_pos.x) * alpha;
+                dot.y = a.map_prev_pos.y + (a.map_curr_pos.y - a.map_prev_pos.y) * alpha;
             }
         }
 
@@ -3369,7 +3507,7 @@ static void hook_UpdateFlyingHudItems(void* gmr) {
                 if (idx >= 0) {
                     const auto& a = g_ai[idx];
                     if (a.tier == SimTier::Parked || a.tier == SimTier::Finished ||
-                        !a.selected_for_render || !a.in_frustum || a.dist2 > 300.0f * 300.0f) {
+                        !a.selected_for_render || !a.in_frustum || a.dist2 > 1200.0f * 1200.0f) {
                         item[0x28] = 0;
                         item[0x2c] = 0;
                         continue;
@@ -3378,10 +3516,23 @@ static void hook_UpdateFlyingHudItems(void* gmr) {
                 item[0x28] = (racer == focused) ? 1 : 0;
                 void** vt = *(void***)racer;
                 if (!vt) continue;
-                const Vec3f* pos = ((const Vec3f*(*)(void*))vt[0xa0 / 8])(racer);
-                if (pos) memcpy(item, pos, 12);
-                const Quat4f* rot = ((const Quat4f*(*)(void*))vt[0xb0 / 8])(racer);
-                if (rot) memcpy(item + 0x0c, rot, 16);
+                Vec3f interp_pos{};
+                Quat4f interp_rot{};
+                bool has_interp_rot = false;
+                if (idx >= 0 && get_interpolated_ai_pose(g_ai[idx], interp_pos, &interp_rot, &has_interp_rot)) {
+                    memcpy(item, &interp_pos, 12);
+                    if (has_interp_rot) {
+                        memcpy(item + 0x0c, &interp_rot, 16);
+                    } else {
+                        const Quat4f* rot = ((const Quat4f*(*)(void*))vt[0xb0 / 8])(racer);
+                        if (rot) memcpy(item + 0x0c, rot, 16);
+                    }
+                } else {
+                    const Vec3f* pos = ((const Vec3f*(*)(void*))vt[0xa0 / 8])(racer);
+                    if (pos) memcpy(item, pos, 12);
+                    const Quat4f* rot = ((const Quat4f*(*)(void*))vt[0xb0 / 8])(racer);
+                    if (rot) memcpy(item + 0x0c, rot, 16);
+                }
                 item[0x2a] = ((bool(*)(void*))vt[0x4d8 / 8])(racer) ? 1 : 0;
                 item[0x2b] = ((bool(*)(void*))vt[0x330 / 8])(racer) ? 1 : 0;
                 item[0x2c] = 0;
@@ -3588,9 +3739,11 @@ static void select_visible_cohort_for_frame(void* level) {
         a.allow_fx            = 0;
         a.allow_lights        = 0;
         a.target_lod          = 5;
-        a.fade_alpha          = 1.0f;
+        float prev_alpha      = (a.fade_alpha >= 0.0f && a.fade_alpha <= 1.0f) ? a.fade_alpha : 1.0f;
         if (a.tier == SimTier::Parked || a.tier == SimTier::Finished || !entity_is_live(a.racer)) {
             a.ever_visible = 0;
+            a.fade_alpha   = 1.0f;
+            a.fade_nocoll  = 0;
             continue;
         }
 
@@ -3604,6 +3757,8 @@ static void select_visible_cohort_for_frame(void* level) {
 
         if (d2 > HORIZON_R2) {
             a.ever_visible = 0;
+            a.fade_alpha   = 1.0f;
+            a.fade_nocoll  = 0;
             continue;
         }
 
@@ -3611,34 +3766,46 @@ static void select_visible_cohort_for_frame(void* level) {
         a.in_frustum = in_f ? 1 : 0;
 
         bool phys = racer_is_physical(a.racer);
-        // Configurable Rail car display range [rail_min_vis_m .. rail_max_vis_m] + smooth proximity fade
+        // No-Collision Vehicle Fade: applies to BOTH non-physical Rail AI and Invincible Physical AI
+        const float fade_r2 = (float)ec.rail_fade_dist_m * (float)ec.rail_fade_dist_m;
         if (!phys) {
             if (d2 > RAIL_MAX_R2) {
                 a.ever_visible = 0;
+                a.fade_alpha   = 1.0f;
+                a.fade_nocoll  = 0;
                 continue;
             }
-            if (ec.rail_fade_enabled && ec.rail_fade_dist_m > ec.rail_min_vis_m) {
-                float min_m  = (float)ec.rail_min_vis_m;
-                float fade_m = (float)ec.rail_fade_dist_m;
-                if (d2 <= min_m * min_m) {
+            if (ec.rail_fade_enabled) {
+                float target = compute_nocoll_fade_target(d2, ec);
+                a.fade_alpha = step_nocoll_fade(prev_alpha, a.fade_nocoll, true, target,
+                                                g_fade_dt_sec, a.ever_visible != 0);
+                if (a.fade_alpha < 0.015f) {
+                    a.fade_alpha   = 0.0f;
                     a.ever_visible = 0;
                     continue;
                 }
-                if (d2 < fade_m * fade_m) {
-                    float d = sqrtf(d2);
-                    float t = (d - min_m) / (fade_m - min_m);
-                    float alpha = t * t * (3.0f - 2.0f * t);
-                    if (alpha < 0.015f) {
-                        a.ever_visible = 0;
-                        continue;
-                    }
-                    a.fade_alpha = alpha;
+            } else {
+                a.fade_alpha  = 1.0f;
+                a.fade_nocoll = 0;
+                if (ec.rail_min_vis_m > 0) {
+                    float hyst_m  = (ec.rail_min_vis_m > 10) ? (float)(ec.rail_min_vis_m - 10) : 0.0f;
+                    float floor_m = a.ever_visible ? hyst_m : (float)ec.rail_min_vis_m;
+                    if (d2 < floor_m * floor_m) continue;
                 }
-            } else if (ec.rail_min_vis_m > 0) {
-                float hyst_m  = (ec.rail_min_vis_m > 10) ? (float)(ec.rail_min_vis_m - 10) : 0.0f;
-                float floor_m = a.ever_visible ? hyst_m : (float)ec.rail_min_vis_m;
-                if (d2 < floor_m * floor_m) continue;
             }
+        } else if (ec.rail_fade_enabled) {
+            bool invuln = (d2 <= fade_r2) && racer_is_invulnerable(a.racer);
+            float target = invuln ? compute_nocoll_fade_target(d2, ec) : 1.0f;
+            a.fade_alpha = step_nocoll_fade(prev_alpha, a.fade_nocoll, invuln, target,
+                                            g_fade_dt_sec, a.ever_visible != 0);
+            if (a.fade_alpha < 0.015f) {
+                a.fade_alpha   = 0.0f;
+                a.ever_visible = 0;
+                continue;
+            }
+        } else {
+            a.fade_alpha  = 1.0f;
+            a.fade_nocoll = 0;
         }
 
         bool close = phys && d2 < 45.f * 45.f;
@@ -3922,9 +4089,9 @@ static void log_render_frame(uint64_t now) {
         if (gl_fl < 0.0f) gl_fl = 0.0f;
         uint32_t fade_subs  = __atomic_exchange_n(&g_fade_sub_cnt,  0u, __ATOMIC_RELAXED);
         uint32_t fade_draws = __atomic_exchange_n(&g_fade_draw_cnt, 0u, __ATOMIC_RELAXED);
-        ENG_DIAG("Perf1024: realFps=%.1f simHz=%.1f inQueue=%d rendered=%d emaMs=%.1f vis=%d/%d far=%d fade(%d/%u/%u) sec(%d/%d/%d/%d->%d/%d/%d/%d) lod(1=%d,2=%d,low=%d) phys=%d(%dHz) rail=%d parked=%d hidP=%d | frameMs(upd=%.1f[vis=%.1f f8=%.1f e0=%.1f fx=%.1f post=%.1f phys=%.1f bt=%.1f tp=%.1f] visU=%.1f gm=%.1f(gmr=%.1f sc=%.1f ai=%.1f) gl=%.1f[q=%.1f sel=%.1f cr=%.1f tw=%.1f lm=%.1f fl=%.1f(rp=%.1f fq=%.1f)] swap=%.1f) updT=%u skip=%u ent=%zu traf=%d(p=%d)/%d glF=%u/%u/%u/%u elapsed=%ums maxDt=%u repark=%u spread=%u overload(rail=%u native=%u) infVis(sw=%u df=%u) elimFix(blk=%u cln=%u) sys(rss=%dMB tex=%d mdl=%d mhz=%d)",
+        ENG_DIAG("Perf1024: realFps=%.1f simHz=%.1f inQueue=%d rendered=%d emaMs=%.1f vis=%d/%d far=%d fade(%d+%d/%u/%u) sec(%d/%d/%d/%d->%d/%d/%d/%d) lod(1=%d,2=%d,low=%d) phys=%d(%dHz) rail=%d parked=%d hidP=%d | frameMs(upd=%.1f[vis=%.1f f8=%.1f e0=%.1f fx=%.1f post=%.1f phys=%.1f bt=%.1f tp=%.1f] visU=%.1f gm=%.1f(gmr=%.1f sc=%.1f ai=%.1f) gl=%.1f[q=%.1f sel=%.1f cr=%.1f tw=%.1f lm=%.1f fl=%.1f(rp=%.1f fq=%.1f)] swap=%.1f) updT=%u skip=%u ent=%zu traf=%d(p=%d)/%d glF=%u/%u/%u/%u elapsed=%ums maxDt=%u repark=%u spread=%u overload(rail=%u native=%u) infVis(sw=%u df=%u) elimFix(blk=%u cln=%u) sys(rss=%dMB tex=%d mdl=%d mhz=%d)",
                  fps, sim_hz, g_in_queue, g_rendered, g_ema_frame_ms, g_last_vis_cnt, max_vis, g_last_far_cnt,
-                 g_last_fade_cnt, fade_subs, fade_draws,
+                 g_last_fade_cnt, g_last_traf_fade_cnt, fade_subs, fade_draws,
                  g_last_sec_cand[0], g_last_sec_cand[1], g_last_sec_cand[2], g_last_sec_cand[3],
                  g_last_sec_sel[0], g_last_sec_sel[1], g_last_sec_sel[2], g_last_sec_sel[3],
                  g_last_lod1_cnt, g_last_lod2_cnt, g_last_lodlow_cnt,
@@ -4443,13 +4610,53 @@ static uintptr_t paraboloid_path(uint8_t* level) {
     return g_base + (enabled ? 0x9ef33c : 0x9ef620);
 }
 
+static void prepare_frame_fade_state() {
+    g_frame_ecfg = ecfg_snapshot();
+    g_fade_model_active = 0;
+    g_last_traf_fade_cnt = 0;
+    if (++g_fade_model_stamp == 0u) {
+        memset(g_fade_model_tab, 0, sizeof(g_fade_model_tab));
+        memset(g_traf_fade_tab, 0, sizeof(g_traf_fade_tab));
+        memset(g_small_fade_tab, 0, sizeof(g_small_fade_tab));
+        g_fade_model_stamp = 1u;
+    }
+    uint64_t now_ms = mono_ms();
+    if (g_fade_last_ms > 0 && now_ms > g_fade_last_ms) {
+        float dt = (float)(now_ms - g_fade_last_ms) * 0.001f;
+        g_fade_dt_sec = (dt < 0.004f) ? 0.004f : ((dt > 0.10f) ? 0.10f : dt);
+    } else {
+        g_fade_dt_sec = 0.0167f;
+    }
+    g_fade_last_ms = now_ms;
+    void* focused = get_focused_racer();
+    void* ref = focused ? focused : g_player_racer;
+    const Vec3f* rpos = entity_get_pos(ref);
+    g_fade_ref_racer = ref;
+    if (valid_pos(rpos)) {
+        g_fade_ref_pos   = *rpos;
+        g_fade_ref_valid = true;
+    } else {
+        g_fade_ref_valid = false;
+    }
+}
+
 static void hook_GameLevelRender(void* level) {
-    if (!level || !is_large_race() || g_in_restart || level != *(void**)(g_base + OFF_GLOBAL_GAMELEVEL))
+    if (!level || g_in_restart || level != *(void**)(g_base + OFF_GLOBAL_GAMELEVEL))
         return orig_GameLevelRender(level);
-    g_upd_since_render = 0;
-    g_upd_frame_us = 0;
     auto* gfx = *(uint8_t**)(g_base + OFF_GLOBAL_GFX_SETTINGS);
     auto* scene = (uint8_t*)level;
+    if (!is_large_race()) {
+        if (!gfx[0x251] && !scene[0xd8]) {
+            prepare_frame_fade_state();
+            g_in_gamelevel_render = true;
+            orig_GameLevelRender(level);
+            g_in_gamelevel_render = false;
+            return;
+        }
+        return orig_GameLevelRender(level);
+    }
+    g_upd_since_render = 0;
+    g_upd_frame_us = 0;
     if (gfx[0x251] || scene[0xd8]) {
         g_last_frame_ms = 0;
         return orig_GameLevelRender(level);
@@ -4468,13 +4675,11 @@ static void hook_GameLevelRender(void* level) {
     g_last_gl_flags[3] = !!gfx[0x327];
     g_render_level = level;
     g_frame_queued = false;
-    g_fade_model_active = 0;
-    if (++g_fade_model_stamp == 0u) {
-        memset(g_fade_model_tab, 0, sizeof(g_fade_model_tab));
-        g_fade_model_stamp = 1u;
-    }
+    prepare_frame_fade_state();
+    g_in_gamelevel_render = true;
     uint64_t start = mono_us();
     orig_GameLevelRender(level);
+    g_in_gamelevel_render = false;
     g_render_level = nullptr;
     gfx[0x327] = sv_refract;
     gfx[0x285] = sv_shadow;
@@ -4617,22 +4822,19 @@ static void hook_AiCtrlUpdate(void* ctrl, uint32_t dt) {
         auto& a = g_ai[idx];
         const Vec3f* p = entity_get_pos(racer);
         if (valid_pos(p)) {
-            float prev_x = a.map_tween_valid >= 1 ? a.map_curr_x : pre_map_pos.x;
-            float prev_y = a.map_tween_valid >= 1 ? a.map_curr_y : pre_map_pos.y;
+            Vec3f prev_p = a.map_tween_valid >= 1 ? a.map_curr_pos : pre_map_pos;
             bool have_prev = (a.map_tween_valid >= 1) || has_pre_map;
-            float dx = p->x - prev_x;
-            float dy = p->y - prev_y;
-            if (have_prev && (dx * dx + dy * dy) < 300.0f * 300.0f) {
-                a.map_prev_x      = prev_x;
-                a.map_prev_y      = prev_y;
-                a.map_curr_x      = p->x;
-                a.map_curr_y      = p->y;
+            float dx = p->x - prev_p.x;
+            float dy = p->y - prev_p.y;
+            float dz = p->z - prev_p.z;
+            if (have_prev && (dx * dx + dy * dy + dz * dz) < 300.0f * 300.0f) {
+                a.map_prev_pos    = prev_p;
+                a.map_curr_pos    = *p;
                 a.map_step_ms     = g_race_elapsed_ms;
                 a.map_dur_ms      = (dt >= 16u && dt <= 2000u) ? dt : 50u;
                 a.map_tween_valid = 2;
             } else {
-                a.map_prev_x      = a.map_curr_x = p->x;
-                a.map_prev_y      = a.map_curr_y = p->y;
+                a.map_prev_pos    = a.map_curr_pos = *p;
                 a.map_step_ms     = g_race_elapsed_ms;
                 a.map_dur_ms      = 0;
                 a.map_tween_valid = 1;
@@ -5387,6 +5589,53 @@ static bool allow_render(void* vis, AiSlot& a) {
     return true;
 }
 
+static float eval_entity_fade(EntityFadeState* tab, uint32_t cap, void* ent,
+                              bool cur_nocoll, float d2, const EngineConfig& ec) {
+    uint32_t h = fade_ptr_hash(ent) & (cap - 1u);
+    EntityFadeState* slot = nullptr;
+    for (uint32_t i = 0; i < 16u; ++i) {
+        auto& e = tab[(h + i) & (cap - 1u)];
+        if (e.entity == ent) { slot = &e; break; }
+        if (e.entity == nullptr && !slot) slot = &e;
+    }
+    if (!slot) {
+        return cur_nocoll ? compute_nocoll_fade_target(d2, ec) : 1.0f;
+    }
+    if (slot->entity == ent && slot->stamp == g_fade_model_stamp) {
+        return slot->alpha;
+    }
+    bool is_new = (slot->entity != ent) || (g_fade_model_stamp > slot->stamp + 4u);
+    float prev_alpha = is_new ? 1.0f : slot->alpha;
+    uint8_t locked   = is_new ? 0u   : slot->nocoll_locked;
+    if (!cur_nocoll && prev_alpha >= 0.995f) {
+        if (slot->entity == ent) {
+            slot->alpha = 1.0f;
+            slot->nocoll_locked = 0;
+            slot->stamp = g_fade_model_stamp;
+        }
+        return 1.0f;
+    }
+    float target = cur_nocoll ? compute_nocoll_fade_target(d2, ec) : 1.0f;
+    float alpha = step_nocoll_fade(prev_alpha, locked, cur_nocoll, target, g_fade_dt_sec, !is_new);
+    if (alpha < 0.015f) alpha = 0.0f;
+    slot->entity        = ent;
+    slot->alpha         = alpha;
+    slot->nocoll_locked = locked;
+    slot->stamp         = g_fade_model_stamp;
+    return alpha;
+}
+
+static float eval_small_racer_fade(void* racer) {
+    if (!racer || !g_in_gamelevel_render || !g_fade_ref_valid || !g_frame_ecfg.rail_fade_enabled) return 1.0f;
+    if (racer == g_player_racer || racer == g_fade_ref_racer) return 1.0f;
+    const Vec3f* pos = entity_get_pos(racer);
+    if (!valid_pos(pos)) return 1.0f;
+    float d2 = distance2(*pos, g_fade_ref_pos);
+    float fade_m = (float)g_frame_ecfg.rail_fade_dist_m;
+    bool nocoll = !racer_is_physical(racer) || ((d2 <= fade_m * fade_m) && racer_is_invulnerable(racer));
+    return eval_entity_fade(g_small_fade_tab, SMALL_FADE_CAP, racer, nocoll, d2, g_frame_ecfg);
+}
+
 static void hook_BikeVisRender(void* vis, void* plane) {
     if (is_large_race() && vis) {
         int i = managed_idx(*(void**)((char*)vis + 0x1c8));
@@ -5414,6 +5663,18 @@ static void hook_BikeVisRender(void* vis, void* plane) {
             orig_BikeVisRender(vis, plane);
             if (hide_rider) *(void**)((char*)vis + 0x380) = sv_rider_mdl;
             if (hide_refl)  *(void**)((char*)vis + 0x388) = sv_rider_refl;
+            return;
+        }
+    } else if (vis && !g_in_restart && g_frame_ecfg.rail_fade_enabled) {
+        float alpha = eval_small_racer_fade(*(void**)((char*)vis + 0x1c8));
+        if (alpha < 0.015f) return;
+        if (alpha < 0.995f) {
+            void* sv_rider_refl = *(void**)((char*)vis + 0x388);
+            *(void**)((char*)vis + 0x388) = nullptr;
+            model_fade_set(*(void**)((char*)vis + 0x40), alpha);
+            model_fade_set(*(void**)((char*)vis + 0x380), alpha);
+            orig_BikeVisRender(vis, plane);
+            *(void**)((char*)vis + 0x388) = sv_rider_refl;
             return;
         }
     }
@@ -5462,6 +5723,29 @@ static void hook_CarVisRender(void* vis, void* plane) {
                 *(void**)((char*)vis + 0x50) = sv_overlay;
             }
             if (!a.allow_refl) *(void**)((char*)vis + 0x48) = sv_refl;
+            return;
+        }
+    } else if (vis && !g_in_restart && g_frame_ecfg.rail_fade_enabled) {
+        float alpha = eval_small_racer_fade(*(void**)((char*)vis + 0x1c8));
+        if (alpha < 0.015f) return;
+        if (alpha < 0.995f) {
+            void* sv_shadow  = *(void**)((char*)vis + 0x60);
+            void* sv_overlay = *(void**)((char*)vis + 0x50);
+            void* sv_refl    = *(void**)((char*)vis + 0x48);
+            *(void**)((char*)vis + 0x60) = nullptr;
+            *(void**)((char*)vis + 0x50) = nullptr;
+            *(void**)((char*)vis + 0x48) = nullptr;
+            bool prev_fx     = g_cur_allow_fx;
+            bool prev_lights = g_cur_allow_lights;
+            g_cur_allow_fx     = false;
+            g_cur_allow_lights = false;
+            model_fade_set(*(void**)((char*)vis + 0x40), alpha);
+            orig_CarVisRender(vis, plane);
+            g_cur_allow_fx     = prev_fx;
+            g_cur_allow_lights = prev_lights;
+            *(void**)((char*)vis + 0x60) = sv_shadow;
+            *(void**)((char*)vis + 0x50) = sv_overlay;
+            *(void**)((char*)vis + 0x48) = sv_refl;
             return;
         }
     }
@@ -6492,6 +6776,37 @@ using FnTrafficUpdate = void(*)(void* tm);
 static FnTrafficUpdate orig_TrafficUpdate = nullptr;
 using FnTrafficUpdateNode = void(*)(void* path, void* node);
 static FnTrafficUpdateNode orig_TrafficUpdateNode = nullptr;
+using FnTrafficCarRender = void(*)(void* car);
+static FnTrafficCarRender orig_TrafficCarRender = nullptr;
+
+// TrafficCar::Render (0x0061b478, vtable 0x02794058+0xF0):
+// Fades no-collision (Ghost-Rail, car+0xF4 == 0) traffic cars smoothly between
+// rail_fade_dist_m and rail_min_vis_m, and smooths fade-in when Bullet physics wakes.
+static void hook_TrafficCarRender(void* car) {
+    if (car && !g_in_restart && g_in_gamelevel_render && g_fade_ref_valid && g_frame_ecfg.rail_fade_enabled) {
+        bool nocoll = (*(uint8_t*)((char*)car + 0xf4) == 0);
+        const Vec3f* pos = entity_get_pos(car);
+        if (valid_pos(pos)) {
+            float d2 = distance2(*pos, g_fade_ref_pos);
+            float alpha = eval_entity_fade(g_traf_fade_tab, TRAF_FADE_CAP, car, nocoll, d2, g_frame_ecfg);
+            if (alpha < 0.015f) {
+                *(uint8_t*)((char*)car + 0xf3) = 1; // keep traffic car alive while faded out
+                return;
+            }
+            if (alpha < 0.995f) {
+                ++g_last_traf_fade_cnt;
+                void* mdl = *(void**)((char*)car + 0x2d0);
+                if (mdl) model_fade_set(mdl, alpha);
+                uint8_t sv_extra_pass = *(uint8_t*)((char*)car + 0x2d8);
+                *(uint8_t*)((char*)car + 0x2d8) = 0; // suppress solid shadow/refl pass while fading
+                orig_TrafficCarRender(car);
+                *(uint8_t*)((char*)car + 0x2d8) = sv_extra_pass;
+                return;
+            }
+        }
+    }
+    orig_TrafficCarRender(car);
+}
 
 static bool patch_traffic_pool_size(uintptr_t base) {
     void* site = (void*)(base + OFF_TRAFFIC_POOL_INIT_IMM);
@@ -7128,16 +7443,19 @@ static EngineHookStatus install_all(uintptr_t base) {
                                         (void*)hook_TrafficUpdate, (void**)&orig_TrafficUpdate);
     bool tNode   = a8hook::install_hook((void*)(base + OFF_TRAFFIC_UPDATE_NODE),
                                         (void*)hook_TrafficUpdateNode, (void**)&orig_TrafficUpdateNode);
+    bool tRend   = (*(uintptr_t*)(base + OFF_TRAFFIC_CAR_VT + 0xf0) == base + OFF_TRAFFIC_CAR_RENDER) &&
+        a8hook::patch_vtable_slot(base + OFF_TRAFFIC_CAR_VT, 0xf0,
+                                  (void*)hook_TrafficCarRender, (void**)&orig_TrafficCarRender);
     st.traffic   = tPool && tGen && tUpd && tNode;
     st.hudFix    = a8hook::install_hook((void*)(base + OFF_INGAME_HUD_UPDATE),
                                         (void*)hook_InGameHUDUpdate, (void**)&orig_InGameHUDUpdate);
     st.blinkCap  = a8hook::install_short_replace((void*)(base + OFF_CAR_VIS_SHOULD_BLINK),
                                                  (void*)repl_ShouldBlinkHide);
 
-    ENG_LOGI("Engine ovtk=%d lap=%d setup=%d guard=%d bike=%d wheels=%d dir=%d infGrid=%d glRend=%d elim=%d traffic=%d(%d/%d/%d/%d) "
+    ENG_LOGI("Engine ovtk=%d lap=%d setup=%d guard=%d bike=%d wheels=%d dir=%d infGrid=%d glRend=%d elim=%d traffic=%d(%d/%d/%d/%d/%d) "
              "hud=%d queue=%d render=%d xform=%d lod=%d rail=%d/%d playerFin=%d hudFix=%d blinkCap=%d",
              ovtkOk, lapOk, st.setup, st.guard, st.bike, st.wheels, st.dirThrot, infGrid, glRend, st.elimMs,
-             st.traffic, tPool, tGen, tUpd, tNode, st.hudText, st.frustum, st.carRender, st.carXform, st.carLod,
+             st.traffic, tPool, tGen, tUpd, tNode, (int)tRend, st.hudText, st.frustum, st.carRender, st.carXform, st.carLod,
              st.railHook, st.railStub, st.pFin, st.hudFix, st.blinkCap);
     return st;
 }

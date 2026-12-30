@@ -422,6 +422,7 @@ static void try_install_hooks() {
 
     // Flying HUD > 32 & 1024+ Engine hooks
     a8hud::g_hud_car_visible = a8eng::hud_car_visible;
+    a8hud::g_hud_sync_pose   = a8eng::hud_sync_marker_pose;
     a8hud::g_large_race = a8eng::is_large_race;
     bool okHud = a8hud::install_all(r.base);
     a8eng::EngineHookStatus eng = a8eng::install_all(r.base);
