@@ -1769,6 +1769,25 @@ public final class InGameOverlay {
             return;
         }
 
+        if (mSelectedCat == EngineConfigSchema.CAT_CHEAT) {
+            boolean onlineLocked = RaceTweaksHook.isInRaceNative() && !RaceTweaksHook.isSinglePlayerAllowedNative();
+            TextView notice = new TextView(act);
+            notice.setText(onlineLocked
+                ? tr("当前为多人联机/线上模式，所有作弊功能已自动禁用",
+                     "Multiplayer / online event active — all cheats auto-disabled")
+                : tr("仅离线单机模式可用，多人联机与线上杯赛将自动禁用",
+                     "Offline Single-Player only — auto-disabled in MP & online events"));
+            notice.setTextColor(onlineLocked ? 0xFFFFB4B4 : 0xFFFFD580);
+            notice.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+            notice.setTypeface(Typeface.DEFAULT_BOLD);
+            notice.setBackground(roundRect(onlineLocked ? 0xCC3B1115 : 0xCC331D08, onlineLocked ? COL_RED : COL_AMBER, 1, 7));
+            notice.setPadding(dp(8), dp(6), dp(8), dp(6));
+            LinearLayout.LayoutParams nLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            nLp.bottomMargin = dp(6);
+            mParamsContainer.addView(notice, nLp);
+        }
+
         for (int i = 0; i < EngineConfigSchema.PARAMS.length; ++i) {
             EngineConfigSchema.ParamDef def = EngineConfigSchema.PARAMS[i];
             if (def.category != mSelectedCat) continue;
@@ -1903,7 +1922,15 @@ public final class InGameOverlay {
         applyVisibilityStates();
     }
 
+    private boolean isOnlineRestrictedRace() {
+        return RaceTweaksHook.isInRaceNative() && !RaceTweaksHook.isSinglePlayerAllowedNative();
+    }
+
     private void toggleCinemaModeInternal(boolean enable) {
+        if (enable && isOnlineRestrictedRace()) {
+            showToast(tr("多人联机/线上模式已自动禁用", "Auto-disabled in Multiplayer / online events"));
+            return;
+        }
         if (enable) {
             mPreCinemaAutopilot = mVals[69];
             mPreCinemaHideHud   = mVals[70];
@@ -1942,6 +1969,10 @@ public final class InGameOverlay {
     }
 
     private void toggleTimeFreezeInternal() {
+        if (!mTimeFrozen && isOnlineRestrictedRace()) {
+            showToast(tr("多人联机/线上模式已自动禁用", "Auto-disabled in Multiplayer / online events"));
+            return;
+        }
         mTimeFrozen = !mTimeFrozen;
         RaceTweaksHook.setTimeFrozenFromOverlay(mTimeFrozen);
         refreshQuickButtons();
@@ -1951,6 +1982,10 @@ public final class InGameOverlay {
         if (mFreeCamActive) {
             disableFreeCamInternal();
         } else {
+            if (isOnlineRestrictedRace()) {
+                showToast(tr("多人联机/线上模式已自动禁用", "Auto-disabled in Multiplayer / online events"));
+                return;
+            }
             mWasFrozenBeforeFreeCam = mTimeFrozen;
             if (!mTimeFrozen) {
                 mTimeFrozen = true;

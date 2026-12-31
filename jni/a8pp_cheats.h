@@ -1,7 +1,8 @@
 #pragma once
 // A8++ v4.0.0 ARM64 Live Cheat & Physics Fun Engine + Pre-Race Cutscene/Countdown Skip
 // All offsets verified directly on libmyAndroid.so (A8++ v4.0.0 arm64-v8a).
-// Works in ALL race modes (Quick Race, Career, Mastery, Events, 8-car & 2048-car).
+// Strictly gated to Offline Single-Player modes (Quick Race, Career, Mastery, Moto Blitz, etc.).
+// Automatically bypassed & restored in Multiplayer (MP/WiFi/Ranked) and Online TLE/Tournament events.
 // Live-tunable from the companion GUI without restarting the game.
 
 #include <android/log.h>
@@ -44,6 +45,11 @@ static constexpr uintptr_t OFF_ASPHALT_CAR_VT        = 0x02784368; // AsphaltCar
 static constexpr uintptr_t OFF_ASPHALT_BIKE_VT       = 0x027802e8; // AsphaltBike primary vtable (+0x188 ClampMaxSpeed, +0x1d0 SetWheelForces)
 static constexpr uintptr_t OFF_BULLET_RB_VT          = 0x028779c0; // BulletRigidBody primary vtable (+0x158 SetGravity)
 static constexpr uint64_t  OFF_RTTI_VEHICLE_ENTITY   = 0x028e36d8; // RTTI type_info for VehicleEntity
+static constexpr uint64_t  OFF_GLOBAL_GAMELEVEL      = 0x028e32a8; // GameLevel*
+static constexpr uint64_t  OFF_GLOBAL_GARAGE_SCENE   = 0x028e7140; // GarageScene* (non-null in menu/garage)
+static constexpr uintptr_t OFF_RACESETUP_SP_VT       = 0x027de5a0; // RaceSetupSP primary vtable
+static constexpr uint64_t  OFF_RTTI_RACESETUP_SP     = 0x028e76d8; // RTTI type_info for RaceSetupSP
+static constexpr uint64_t  OFF_RTTI_RACESETUP_MP     = 0x028f2c38; // RTTI type_info for RaceSetupMPBase
 
 struct Vec3f { float x, y, z; };
 
@@ -68,11 +74,13 @@ struct HitCooldown {
     uint64_t ms;
 };
 
-static uintptr_t g_base          = 0;
-static void*     g_player_racer  = nullptr;
-static void*     g_player_veh    = nullptr;
-static void*     g_player_body   = nullptr;
-static void*     g_player_nitro  = nullptr;
+static uintptr_t        g_base              = 0;
+static volatile int32_t g_sp_allowed        = 0; // Fail-closed: only 1 in verified offline SP races
+static void*            g_last_blocked_race = nullptr;
+static void*            g_player_racer      = nullptr;
+static void*            g_player_veh        = nullptr;
+static void*            g_player_body       = nullptr;
+static void*            g_player_nitro      = nullptr;
 
 // Recorded vanilla baseline for the current player vehicle instance so mass scaling
 // is 100% reversible & live-tunable without ever drifting or bottoming out suspension.
@@ -159,6 +167,99 @@ static inline void* cast_to_vehicle_entity(void* obj) {
     return fnCast(obj, (void*)(g_base + OFF_RTTI_VEHICLE_ENTITY));
 }
 
+// Verified from Race::IsMultiplayer (0x6250d0) & CreateRewardProcessor (0xa4a700):
+//   Offline SP whitelist: 0..10 (Career, Mastery, TagRaceSP, QuickRace, CarSeries,
+//   R&D, Championship, ChampionshipCareer, SpecialEvent, MotoBlitz), 20 (MSSEvent), 21 (Minigame).
+//   Blocked: 11,12,13,15 = Multiplayer (MP/WiFi/Ranked/TournamentMP),
+//            14,16       = TournamentSP / TLE online leaderboard cups,
+//            17..19      = reserved/online event types.
+static inline bool is_launch_type_offline_sp(uint32_t lt) {
+    return (lt <= 10u) || (lt == 20u) || (lt == 21u);
+}
+
+static inline bool is_race_singleplayer_allowed(void* race) {
+    if (!race) return false;
+    uint32_t lt = *(uint32_t*)((char*)race + 0xdc);
+    return is_launch_type_offline_sp(lt);
+}
+
+static inline bool is_race_setup_sp(void* race_setup) {
+    if (!race_setup || !g_base) return false;
+    uintptr_t vt = *(uintptr_t*)race_setup;
+    if (vt == (g_base + OFF_RACESETUP_SP_VT)) return true;
+    void** vtbl = (void**)vt;
+    if (!vtbl || !vtbl[0x08 / 8]) return false;
+    auto fnCast = (void*(*)(void*, void*))vtbl[0x08 / 8];
+    if (fnCast(race_setup, (void*)(g_base + OFF_RTTI_RACESETUP_MP)) != nullptr) return false;
+    return fnCast(race_setup, (void*)(g_base + OFF_RTTI_RACESETUP_SP)) != nullptr;
+}
+
+static inline bool is_singleplayer_allowed() {
+    return __atomic_load_n(&g_sp_allowed, __ATOMIC_ACQUIRE) != 0;
+}
+
+static void restore_player_mass_and_suspension() {
+    if (!g_mass_tracked_veh || !g_mass_tracked_body || g_base_mass <= 50.0f) return;
+    if (fabsf(g_applied_mass_scale - 1.0f) <= 0.001f) return;
+    if (!is_bullet_rigid_body(g_mass_tracked_body)) {
+        g_applied_mass_scale = 1.0f;
+        return;
+    }
+    rb_set_mass(g_mass_tracked_body, g_base_mass);
+    uintptr_t wbeg = *(uintptr_t*)((char*)g_mass_tracked_veh + 0xa0);
+    uintptr_t wend = *(uintptr_t*)((char*)g_mass_tracked_veh + 0xa8);
+    if (wbeg && wend > wbeg && g_base_wheel_count > 0) {
+        size_t n = (wend - wbeg) >> 3;
+        if ((int)n > g_base_wheel_count) n = (size_t)g_base_wheel_count;
+        void** warr = (void**)wbeg;
+        for (size_t i = 0; i < n; ++i) {
+            char* w = (char*)warr[i];
+            if (!w) break;
+            char* susp = w + 0x78;
+            *(float*)(susp + 0x10) = g_base_wheels[i].stiffness;
+            *(float*)(susp + 0x14) = g_base_wheels[i].damp_comp;
+            *(float*)(susp + 0x18) = g_base_wheels[i].damp_relax;
+            *(float*)(susp + 0x34) = g_base_wheels[i].max_force;
+        }
+    }
+    g_applied_mass_scale = 1.0f;
+    CHT_LOGI("Restored vanilla player mass & suspension (non-SP gate)");
+}
+
+static bool refresh_singleplayer_gate(void* level = nullptr) {
+    if (!g_base) {
+        __atomic_store_n(&g_sp_allowed, 0, __ATOMIC_RELEASE);
+        return false;
+    }
+    if (*(void**)(g_base + OFF_GLOBAL_GARAGE_SCENE) != nullptr) {
+        __atomic_store_n(&g_sp_allowed, 0, __ATOMIC_RELEASE);
+        return false;
+    }
+    if (!level) level = *(void**)(g_base + OFF_GLOBAL_GAMELEVEL);
+    if (!level) {
+        __atomic_store_n(&g_sp_allowed, 0, __ATOMIC_RELEASE);
+        return false;
+    }
+    void* race_setup = *(void**)((char*)level + 0x570);
+    void* race       = *(void**)((char*)level + 0x5a8);
+    bool ok = is_race_setup_sp(race_setup) && is_race_singleplayer_allowed(race);
+    __atomic_store_n(&g_sp_allowed, ok ? 1 : 0, __ATOMIC_RELEASE);
+    if (!ok) {
+        restore_player_mass_and_suspension();
+        g_player_racer = nullptr;
+        g_player_veh   = nullptr;
+        g_player_body  = nullptr;
+        g_player_nitro = nullptr;
+        if (race_setup && race && g_last_blocked_race != race) {
+            g_last_blocked_race = race;
+            uint32_t lt = *(uint32_t*)((char*)race + 0xdc);
+            CHT_LOGW("Multiplayer/Online event detected (setup=%p sp=%d launch=%u) -> cheats auto-disabled",
+                     race_setup, (int)is_race_setup_sp(race_setup), lt);
+        }
+    }
+    return ok;
+}
+
 static void reset(bool restart = false) {
     memset(g_hit_cd, 0, sizeof(g_hit_cd));
     g_hit_cd_cursor = 0;
@@ -170,6 +271,8 @@ static void reset(bool restart = false) {
         g_applied_mass_scale = -1.0f;
         return;
     }
+    __atomic_store_n(&g_sp_allowed, 0, __ATOMIC_RELEASE);
+    g_last_blocked_race  = nullptr;
     g_player_racer       = nullptr;
     g_player_veh         = nullptr;
     g_player_body        = nullptr;
@@ -283,9 +386,9 @@ static void sync_player_mass_and_suspension(const EngineConfig& ec) {
     }
 }
 
-// Called every simulation tick from GameModeBase::Update (runs in ALL race modes, not only large races!)
+// Called every simulation tick from GameModeBase::Update; strictly gated to offline SP races!
 static void on_tick(void* player_racer, uint32_t /*dt_ms*/) {
-    if (!player_racer) {
+    if (!refresh_singleplayer_gate(nullptr) || !player_racer) {
         g_player_racer = nullptr;
         g_player_veh   = nullptr;
         g_player_body  = nullptr;
@@ -319,7 +422,7 @@ using FnSetWrecked = void(*)(void* racer, uint32_t reason);
 static FnSetWrecked orig_SetWrecked = nullptr;
 
 static void hook_SetWrecked(void* racer, uint32_t reason) {
-    if (racer && racer == g_player_racer && reason != 0u && reason != 5u) {
+    if (is_singleplayer_allowed() && racer && racer == g_player_racer && reason != 0u && reason != 5u) {
         if (ecfg_snapshot().cheat_god_mode) {
             *((uint8_t*)racer + 0x348) = 0;
             *((uint8_t*)racer + 0x349) = 0;
@@ -337,7 +440,7 @@ using FnApplyTakedown = void(*)(void* victim, void* info);
 static FnApplyTakedown orig_ApplyTakedown = nullptr;
 
 static void hook_ApplyTakedown(void* victim, void* info) {
-    if (victim && victim == g_player_racer && ecfg_snapshot().cheat_god_mode) {
+    if (is_singleplayer_allowed() && victim && victim == g_player_racer && ecfg_snapshot().cheat_god_mode) {
         return;
     }
     orig_ApplyTakedown(victim, info);
@@ -351,7 +454,7 @@ static FnNitroUpdate orig_NitroUpdate = nullptr;
 
 static void hook_NitroUpdate(void* nitro, uint32_t dt_ms) {
     orig_NitroUpdate(nitro, dt_ms);
-    if (!nitro || nitro != g_player_nitro) return;
+    if (!is_singleplayer_allowed() || !nitro || nitro != g_player_nitro) return;
     if (!ecfg_snapshot().cheat_inf_nitro) return;
 
     // Source = 25 (0x19) skips anti-cheat telemetry counters & writes XOR+shadow cleanly.
@@ -376,7 +479,7 @@ using FnOnCollision = void(*)(void* racer, void* colInfo);
 static FnOnCollision orig_OnCollision = nullptr;
 
 static void hook_OnCollision(void* racer, void* colInfo) {
-    const bool is_player = (racer && racer == g_player_racer && colInfo != nullptr);
+    const bool is_player = (is_singleplayer_allowed() && racer && racer == g_player_racer && colInfo != nullptr);
     EngineConfig ec{};
     Vec3f pre_vel{0.f, 0.f, 0.f};
     bool  has_pre_vel = false;
@@ -508,7 +611,7 @@ static FnSetWheelForces orig_CarSetWheelForces  = nullptr;
 static FnSetWheelForces orig_BikeSetWheelForces = nullptr;
 
 static inline void scale_wheel_forces(void* veh, float& engineTorque, float& frontBrake, float& rearBrake) {
-    if (!veh) return;
+    if (!veh || !is_singleplayer_allowed()) return;
     EngineConfig ec = ecfg_snapshot();
     if (veh == g_player_veh) {
         float m_scale = (g_applied_mass_scale > 0.0f) ? g_applied_mass_scale : 1.0f;
@@ -550,7 +653,7 @@ static FnGetNitroTorqueDelta orig_GetNitroTorqueDelta = nullptr;
 
 static float hook_GetNitroTorqueDelta(void* nitro) {
     float val = orig_GetNitroTorqueDelta(nitro);
-    if (nitro && nitro == g_player_nitro) {
+    if (is_singleplayer_allowed() && nitro && nitro == g_player_nitro) {
         EngineConfig ec = ecfg_snapshot();
         float m_scale = (g_applied_mass_scale > 0.0f) ? g_applied_mass_scale : 1.0f;
         if (g_base_mass > 50.0f && is_bullet_rigid_body(g_player_body)) {
@@ -578,6 +681,10 @@ static FnClampMaxSpeed orig_BikeClampMaxSpeed = nullptr;
 
 static void handle_clamp_max_speed(void* veh, FnClampMaxSpeed orig_fn) {
     if (!veh || !orig_fn) return;
+    if (!is_singleplayer_allowed()) {
+        orig_fn(veh);
+        return;
+    }
     EngineConfig ec = ecfg_snapshot();
 
     if (veh == g_player_veh) {
@@ -676,7 +783,7 @@ using FnSetGravity = void(*)(void* body, const Vec3f* g);
 static FnSetGravity orig_SetGravity = nullptr;
 
 static void hook_SetGravity(void* body, const Vec3f* g) {
-    if (body && body == g_player_body && g) {
+    if (is_singleplayer_allowed() && body && body == g_player_body && g) {
         int32_t pct = ecfg_snapshot().cheat_gravity_pct;
         if (pct != 100) {
             float s = (float)pct * 0.01f;
@@ -748,7 +855,7 @@ static void start_race_bgm_if_needed() {
 }
 
 static void hook_StartCinematicSP(void* race) {
-    if (race && ecfg_snapshot().skip_prerace_cinematic) {
+    if (race && is_race_singleplayer_allowed(race) && ecfg_snapshot().skip_prerace_cinematic) {
         finish_sequence_immediately(get_race_cinematic_sp_seq(race));
         start_race_bgm_if_needed();
         CHT_LOGI("Skipped pre-race CinematicSP (race=%p)", race);
@@ -773,6 +880,10 @@ static void hook_StartSeqUpdate(void* startSeq) {
 
     void* race      = *(void**)((char*)startSeq + 0x08);
     void* raceSetup = *(void**)((char*)startSeq + 0x28);
+    if (!is_race_singleplayer_allowed(race) || !is_race_setup_sp(raceSetup)) {
+        orig_StartSeqUpdate(startSeq);
+        return;
+    }
     int32_t& state  = *(int32_t*)((char*)startSeq + 0x30);
     int32_t& paused = *(int32_t*)((char*)startSeq + 0x34);
 
@@ -849,6 +960,7 @@ static void hook_StartSeqUpdate(void* startSeq) {
 
 // Helper for Rail AI dt scaling in a8pp_1024_engine.h
 static inline uint32_t scale_rail_ai_dt(uint32_t dt, uint32_t salt) {
+    if (!is_singleplayer_allowed()) return dt;
     int32_t pct = ecfg_snapshot().cheat_ai_speed_pct;
     if (pct == 100) return dt;
     if (pct <= 0)   return 0u;

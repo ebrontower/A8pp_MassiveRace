@@ -5500,6 +5500,9 @@ static void hook_GameLevelUpdate(void* level, uint32_t dt_us) {
         // without calling GameLevel::Render — NEVER throttle it! Also clean up any
         // leftover post-race state if we returned to the menu without Shutdown firing.
         a8fc::set_in_race_scene(false);
+        if (a8cheat::is_singleplayer_allowed()) {
+            a8cheat::reset(false);
+        }
         if (a8fc::is_freecam_enabled() || a8fc::is_time_frozen()) {
             a8fc::on_race_exit_or_restart(true);
         }

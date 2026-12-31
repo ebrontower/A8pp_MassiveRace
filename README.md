@@ -26,6 +26,11 @@ An open-source LSPosed native tuning & massive-race engine module for **Asphalt 
   - 46 runtime engine parameters grouped into 6 categories, built-in & custom user presets, 1-tap Undo, bilingual search, and 1-tap force-stop & relaunch.
   - Automatic language detection (`Follow System` / `English` / `简体中文`) with an instant top-bar switcher.
 
+> [!NOTE]
+> **Offline Single-Player Only for Cheats & Fair-Play Safeguard**
+> - All cheats (God Mode, Infinite Nitro, Weight, Instant Takedown, Top Speed/Accel, Gravity, AI Speed), Time Freeze, Free Camera, Cinema Mode, Autopilot, and Pre-Race/Countdown Skip are strictly gated at the native level to **offline Single-Player** modes (`RaceSetupSP` + offline `launch_type`).
+> - Entering **Multiplayer** (World Series / Ranked / Wi-Fi / Tournament MP) or **Online Leaderboard Events** (TLE) automatically disables and restores these modifications.
+
 ## Requirements & Usage
 
 1. Install **Asphalt 8++ v4.0.0** (`com.gameloft.asphalt8plusplus`, 64-bit ARM64).
@@ -71,6 +76,11 @@ Note: Java bytecode is compiled with `d8 --no-desugaring --min-api 21`, so avoid
 - **快速比赛自由改参**：自定义车手数量（`1..2048+`）、圈数、毫秒级小数淘汰时间（如 `0.1s` / `0.333s`）、撞毁目标数、交通车密度；支持在独立控制台 App 或**游戏内快速比赛界面长按右下角 Select 按钮**呼出原生弹窗调节。
 - **HUD 与结算修复**：支持超过 32 名车手的动态金字悬浮名次标（`1..999999+`）及千车完赛排行榜防卡死。
 - **中英双语控制台**：提供 46 项引擎参数实时调节、内置与自定义预设管理、一键撤回、中英文混合搜索、一键强退重启，支持顶部一键切换语言（跟随系统 / 简体中文 / English）。
+
+> [!NOTE]
+> **单机限定与防联机开挂说明**
+> - 所有作弊功能（无敌、无限氮气、车重、一碰撞翻、极速/加速、重力、AI 调速）以及时间冻结、自由视角、电影模式、自动驾驶、跳过赛前过场/倒计时，均在底层严格限制为**仅离线单机模式可用**（校验 `RaceSetupSP` 与离线赛事类型白名单）。
+> - 进入**多人联机**（世界系列赛 / 排位 / 局域网 / 联机锦标赛）或**线上排行榜杯赛（TLE）**时将自动禁用并还原相关修改。
 
 ## 使用方法
 

@@ -25,10 +25,10 @@
 
 #include "arm64_hook.h"
 #include "a8pp_config.h"
+#include "a8pp_cheats.h"
 #include "a8pp_freecam.h"
 #include "a8pp_native_ui.h"
 #include "a8pp_hud_ext.h"
-#include "a8pp_cheats.h"
 #include "a8pp_1024_engine.h"
 #include "a8pp_leaderboard.h"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "A8PP_MOD", __VA_ARGS__)
@@ -229,6 +229,8 @@ static void* hook_RaceCtorCall(void* dest, void* event_src, void* launch_desc) {
                  *(int32_t*)(p + 0x3c), tkd_victims, (unsigned)orig_traf, (unsigned)*(uint8_t*)(p + 0x43),
                  (unsigned)gfx_traf, launch_type,
                  snap.racers, snap.laps, snap.elim_ms, snap.knockdown, snap.traffic);
+        } else if (!a8cheat::is_launch_type_offline_sp(launch_type)) {
+            LOGI("Online/Multiplayer race constructed (launch=%u) -> single-player cheats locked", launch_type);
         }
     }
     return ret;
@@ -653,6 +655,11 @@ Java_com_a8pp_racetweaks_RaceTweaksHook_nativeSetFreeCamSpeed(JNIEnv*, jclass, j
 JNIEXPORT jboolean JNICALL
 Java_com_a8pp_racetweaks_RaceTweaksHook_nativeIsInRace(JNIEnv*, jclass) {
     return a8fc::is_in_race_scene() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_a8pp_racetweaks_RaceTweaksHook_nativeIsSinglePlayerAllowed(JNIEnv*, jclass) {
+    return a8cheat::is_singleplayer_allowed() ? JNI_TRUE : JNI_FALSE;
 }
 
 } // extern "C"

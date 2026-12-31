@@ -71,6 +71,7 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
     private static native void nativeAddFreeCamLook(float dyaw, float dpitch);
     private static native void nativeSetFreeCamSpeed(float speedMps);
     private static native boolean nativeIsInRace();
+    private static native boolean nativeIsSinglePlayerAllowed();
 
     private static synchronized Handler getBridgeHandler() {
         if (sBridgeHandler == null) {
@@ -179,6 +180,24 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
         try {
             nativeSetStealthHideHud(hidden);
         } catch (Throwable ignored) {}
+    }
+
+    static boolean isInRaceNative() {
+        if (!sNativeLoaded) return false;
+        try {
+            return nativeIsInRace();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static boolean isSinglePlayerAllowedNative() {
+        if (!sNativeLoaded) return false;
+        try {
+            return nativeIsSinglePlayerAllowed();
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     static boolean isTimeFrozenNative() {
@@ -350,6 +369,10 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
                 Runtime.getRuntime().halt(0);
             } else if (EngineConfigSchema.ACTION_TIME_FREEZE.equals(action)) {
                 boolean frozen = intent.getBooleanExtra("frozen", false);
+                if (frozen && isInRaceNative() && !isSinglePlayerAllowedNative()) {
+                    Log.w(TAG, "Blocked ACTION_TIME_FREEZE in Multiplayer/Online race");
+                    frozen = false;
+                }
                 Log.i(TAG, "Received ACTION_TIME_FREEZE -> frozen=" + frozen);
                 if (sNativeLoaded) {
                     try { nativeSetTimeFrozen(frozen); } catch (Throwable ignored) {}

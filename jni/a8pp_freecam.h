@@ -190,6 +190,11 @@ static inline bool is_time_frozen() {
 }
 
 static inline void set_time_frozen(bool frozen) {
+    if (frozen && __atomic_load_n(&g_in_race_scene, __ATOMIC_ACQUIRE) != 0 && !a8cheat::is_singleplayer_allowed()) {
+        FC_LOGW("Blocked Time freeze in Multiplayer/Online race");
+        __atomic_store_n(&g_time_frozen, 0, __ATOMIC_RELEASE);
+        return;
+    }
     __atomic_store_n(&g_time_frozen, frozen ? 1 : 0, __ATOMIC_RELEASE);
     FC_LOGI("Time freeze -> %d", frozen ? 1 : 0);
 }
@@ -218,6 +223,10 @@ static inline bool get_freecam_pos(Vec3* out) {
 }
 
 static inline void set_freecam_enabled(bool enabled) {
+    if (enabled && __atomic_load_n(&g_in_race_scene, __ATOMIC_ACQUIRE) != 0 && !a8cheat::is_singleplayer_allowed()) {
+        FC_LOGW("Blocked FreeCam in Multiplayer/Online race");
+        enabled = false;
+    }
     pthread_mutex_lock(&g_mu);
     __atomic_store_n(&g_freecam_active, enabled ? 1 : 0, __ATOMIC_RELEASE);
     if (!enabled) {
@@ -413,10 +422,15 @@ static inline void sync_clean_lut_layers(void* level) {
 // Pre-update tick: applies Autopilot (100% independent of Cinema Mode!) and sets level+0x950
 static inline void apply_live_race_modes(void* level, void* target_racer) {
     if (!level || !g_base) return;
+    const bool sp_ok = a8cheat::refresh_singleplayer_gate(level);
+    if (!sp_ok && (is_freecam_enabled() || is_time_frozen())) {
+        FC_LOGW("Force-clearing TimeFreeze/FreeCam in Multiplayer/Online race");
+        on_race_exit_or_restart(true);
+    }
     const EngineConfig ec = ecfg_snapshot();
     void* gm = get_gamemode_from_level(level);
 
-    int32_t want_ap = (ec.autopilot_enabled != 0) ? 1 : 0;
+    int32_t want_ap = (sp_ok && ec.autopilot_enabled != 0) ? 1 : 0;
     if (gm && *(void***)gm) {
         if (want_ap != g_ap_last_applied || want_ap == 1) {
             auto fn_set_ap = (void(*)(void*, uint8_t))(*(void***)gm)[0x198 / 8];
@@ -430,7 +444,7 @@ static inline void apply_live_race_modes(void* level, void* target_racer) {
         }
     }
 
-    bool want_cinema = (ec.cinema_mode != 0) && !is_freecam_enabled();
+    bool want_cinema = sp_ok && (ec.cinema_mode != 0) && !is_freecam_enabled();
     auto fn_set_endcam = (void(*)(void*, void*))(g_base + OFF_GAMELEVEL_SET_ENDRACE);
     if (want_cinema) {
         if (target_racer) {

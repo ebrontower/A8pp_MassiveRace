@@ -47,7 +47,7 @@ public final class EngineConfigSchema {
         "HUD 悬浮标、小地图与排行榜",
         "交通车系统",
         "高级引擎与诊断",
-        "作弊与物理趣味功能",
+        "作弊与物理趣味（仅单机）",
         "实用功能与视角控制"
     };
 
@@ -58,7 +58,7 @@ public final class EngineConfigSchema {
         "Floating HUD, Minimap & Leaderboard",
         "Traffic System",
         "Advanced Engine & Diagnostics",
-        "Cheats & Physics Fun",
+        "Cheats & Physics Fun (SP Only)",
         "Tools, Camera & Skip"
     };
 
@@ -69,7 +69,7 @@ public final class EngineConfigSchema {
         "头顶悬浮名次标、小地图全景/缩放、完赛排行榜与按钮延迟",
         "大赛事交通车上限、交通物理气泡与多车道散开",
         "大赛事阈值、AI 交互上限、追帧限流与贴花并行数",
-        "无敌、无限氮气、车重、一碰撞翻、极速/加速、重力与 AI 调速",
+        "仅离线单机模式可用，多人联机与线上杯赛自动禁用（无敌、无限氮气、车重、极速/加速等）",
         "悬浮窗、电影模式、自动驾驶与跳过赛前过场/倒计时（均即时生效）"
     };
 
@@ -80,7 +80,7 @@ public final class EngineConfigSchema {
         "Overhead rank markers, overview minimap & dot size, leaderboard & Next delay",
         "Large-race traffic cap, traffic physics bubble & multi-lane spread",
         "Large-race threshold, AI interact cap, catch-up guard & decal workers",
-        "God Mode, Infinite Nitro, Weight, Instant Takedown, Speed/Accel, Gravity & AI Speed",
+        "Offline Single-Player only; auto-disabled in Multiplayer & Online TLE events",
         "Floating Overlay, Cinema Mode, Autopilot & Skip Pre-Race Cutscene/Countdown (all live)"
     };
 
@@ -414,16 +414,16 @@ public final class EngineConfigSchema {
             "Cinema Mode (Finish Cam)", "Switches to vanilla post-finish cinematic camera; automatically hides Game HUD and enables Autopilot, restoring on exit", "",
             true, 0, 0, 1, 1),
         new ParamDef(69, CAT_UTILITY, "autopilot_enabled",
-            "自动驾驶（冲线 AI）", "复用原版冲线后的自动驾驶逻辑接管玩家车辆，可随时开关，即时生效", "",
-            "Autopilot (Finish AI)", "Reuses vanilla post-finish autopilot AI to drive the player vehicle, toggleable live anytime", "",
+            "自动驾驶（冲线 AI）", "复用原版冲线后的自动驾驶逻辑接管玩家车辆，仅单机生效（联机与线上赛事自动禁用）", "",
+            "Autopilot (Finish AI)", "Reuses vanilla post-finish autopilot AI in offline Single-Player only (auto-disabled in MP & online events)", "",
             true, 0, 0, 1, 1),
         new ParamDef(66, CAT_UTILITY, "skip_prerace_cinematic",
-            "跳过赛前过场动画", "加载完成或重开比赛时跳过开场赛道巡游过场动画，直接进入 3-2-1 倒计时（或摩托车热车），所有单人模式均生效", "",
-            "Skip Pre-Race Cutscene", "Skips the pre-race track flyby intro cutscene on start & restart, jumping straight to 3-2-1 countdown (or bike heat-up) in all SP modes", "",
+            "跳过赛前过场动画", "加载完成或重开比赛时跳过开场赛道巡游过场动画，直接进入 3-2-1 倒计时（仅离线单机生效，联机与线上杯赛自动禁用）", "",
+            "Skip Pre-Race Cutscene", "Skips the pre-race track flyby intro cutscene on start & restart (offline SP only; auto-disabled in MP & online TLE)", "",
             true, 0, 0, 1, 1),
         new ParamDef(67, CAT_UTILITY, "skip_countdown",
-            "跳过 3-2-1 倒计时", "跳过赛前 3-2-1 倒计时镜头直接起步 GO！可与“跳过赛前过场动画”同时开启实现加载完瞬间发车", "",
-            "Skip 3-2-1 Countdown", "Skips the 3-2-1 countdown camera cuts and launches straight into GO! Combine with Skip Pre-Race Cutscene for instant launch", "",
+            "跳过 3-2-1 倒计时", "跳过赛前 3-2-1 倒计时镜头直接起步 GO！仅离线单机生效（多人联机与线上杯赛自动禁用）", "",
+            "Skip 3-2-1 Countdown", "Skips the 3-2-1 countdown camera cuts into GO! Offline SP only (auto-disabled in MP & online TLE)", "",
             true, 0, 0, 1, 1),
         new ParamDef(72, CAT_UTILITY, "freecam_clean_filters",
             "自由视角屏蔽镜头滤镜", "自由视角下屏蔽撞翻闪黑、传送门畸变、水滴/油渍与氮气径向模糊等瞬态镜头特效，同时完整保留赛道与各区域环境色滤镜(LUT)/光柱/HDR/雾效", "",
