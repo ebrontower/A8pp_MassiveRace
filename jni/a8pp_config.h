@@ -24,7 +24,7 @@ struct RaceTweaksConfig {
     int64_t gui_ts    = 0; // last applied GUI timestamp to avoid clobbering newer in-game edits
 };
 
-static constexpr int ENGINE_CFG_COUNT = 73;
+static constexpr int ENGINE_CFG_COUNT = 74;
 
 struct EngineConfig {
     // Group 1: Rendering & Visibility
@@ -129,6 +129,7 @@ struct EngineConfig {
     int32_t hide_game_hud            = 0;  // [70] 0..1 (hide all in-game HUD)
     int32_t cinema_mode              = 0;  // [71] 0..1 (vanilla post-finish EndRace camera + auto hide HUD + autopilot)
     int32_t freecam_clean_filters    = 1;  // [72] 0..1 (Free Cam blocks transient lens filters while keeping track zone LUTs)
+    int32_t mt_worker_enabled        = 1;  // [73] 0..1 (4-thread worker pool for parallel cull/tween/renderpass/sort)
 };
 
 static pthread_mutex_t g_cfg_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -231,6 +232,7 @@ static void ecfg_sanitize(EngineConfig& e) {
     e.hide_game_hud            = clamp_range_i32(e.hide_game_hud, 0, 1);
     e.cinema_mode              = clamp_range_i32(e.cinema_mode, 0, 1);
     e.freecam_clean_filters    = clamp_range_i32(e.freecam_clean_filters, 0, 1);
+    e.mt_worker_enabled        = clamp_range_i32(e.mt_worker_enabled, 0, 1);
 }
 
 static void cfg_set_dir(const char* dir) {
@@ -331,6 +333,7 @@ static void ecfg_apply_array(const int32_t* v, int count) {
     if (count > 70) g_ecfg.hide_game_hud            = v[70];
     if (count > 71) g_ecfg.cinema_mode              = v[71];
     if (count > 72) g_ecfg.freecam_clean_filters    = v[72];
+    if (count > 73) g_ecfg.mt_worker_enabled        = v[73];
     ecfg_sanitize(g_ecfg);
     EngineConfig s = g_ecfg;
     pthread_mutex_unlock(&g_cfg_mu);
@@ -429,6 +432,7 @@ static void ecfg_load() {
         else if (!strcmp(key, "hide_game_hud"))            g_ecfg.hide_game_hud = val;
         else if (!strcmp(key, "cinema_mode"))              g_ecfg.cinema_mode = val;
         else if (!strcmp(key, "freecam_clean_filters"))    g_ecfg.freecam_clean_filters = val;
+        else if (!strcmp(key, "mt_worker_enabled"))        g_ecfg.mt_worker_enabled = val;
     }
     fclose(f);
     ecfg_sanitize(g_ecfg);
@@ -517,6 +521,7 @@ static void ecfg_save() {
     fprintf(f, "hide_game_hud=%d\n", e.hide_game_hud);
     fprintf(f, "cinema_mode=%d\n", e.cinema_mode);
     fprintf(f, "freecam_clean_filters=%d\n", e.freecam_clean_filters);
+    fprintf(f, "mt_worker_enabled=%d\n", e.mt_worker_enabled);
     fclose(f);
     pthread_mutex_unlock(&g_cfg_mu);
 }

@@ -16,6 +16,7 @@
 
 #include "arm64_hook.h"
 #include "a8pp_config.h"
+#include "a8pp_mt.h"
 
 #define ENG_DIAG(...) a8diag::log("A8PP_1024", __VA_ARGS__)
 #define ENG_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "A8PP_1024", __VA_ARGS__)
@@ -51,6 +52,14 @@ static constexpr uintptr_t OFF_QUEUE = 0x9ee640, OFF_GRADE = 0x9ecbf8;
 static constexpr uintptr_t OFF_BIKE_VT = 0x27817d8, OFF_VISUAL = 0x4401e8;
 static constexpr uintptr_t OFF_SCENE_VT    = 0x0289f018; // Scene (+0xA0 RenderPass 0x1bc5f98)
 static constexpr uint64_t  OFF_SCENE_RENDER_PASS       = 0x01bc5f98; // jet::Scene::RenderPass(scene, passId) — also tail-called by A8Scene::RenderPass (0x131ef70)!
+static constexpr uint64_t  OFF_SCENE_PASS_BEGIN_CALL   = 0x01bc60a4; // bl 0x1bfaf10 inside Scene::RenderPass (camera & occluders ready)
+static constexpr uint64_t  OFF_SCENE_PASS_CULL_CALL    = 0x01bc610c; // bl 0x1bc62a4 (Scene::IsCulled) inside Scene::RenderPass
+static constexpr uint64_t  OFF_CAM_IS_DIRTY            = 0x01baffc0; // jet::Camera::IsDirty(cam)
+static constexpr uint64_t  OFF_CAM_UPDATE_MATS         = 0x01baf924; // jet::Camera::UpdateMatricesAndFrustum(cam)
+static constexpr uint64_t  OFF_FLUSH_SORT_CALL         = 0x01c003b8; // bl 0x1c1e92c (std::sort) inside FlushQueueInternal
+static constexpr uint64_t  OFF_FLUSH_CMP_0             = 0x01c008c0; // RenderItem cmp: pass/layer asc, key asc
+static constexpr uint64_t  OFF_FLUSH_CMP_1             = 0x01c008f8; // RenderItem cmp: layer asc, dist asc, key asc
+static constexpr uint64_t  OFF_FLUSH_CMP_2             = 0x01c00944; // RenderItem cmp: layer asc, dist desc, key asc
 static constexpr uintptr_t OFF_RENDERER_VT = 0x028a0278; // Renderer (+0x150 SubmitMesh 0x1c00f9c, +0x158 FlushQueues 0x1c007ac)
 static constexpr uint64_t  OFF_MODEL_RENDER            = 0x01bbd39c; // Model::Render(model)
 static constexpr uint64_t  OFF_VEC_PTR_PUSH_BACK       = 0x01c1f3e4; // vector<RenderItem*>::push_back(vec, item*)
@@ -130,7 +139,12 @@ static constexpr uint64_t OFF_CAR_VIS_UPDATE_XFORM     = 0x004439d0; // CarVisua
 static constexpr uint64_t OFF_CAR_VIS_SET_DEF          = 0x00443bb0; // VehicleVisualImpl::SetVisualDef(self, def)
 static constexpr uint64_t OFF_BIKE_VIS_SET_DEF         = 0x0051c96c; // BikeVisualImpl::SetVisualDef(self, def)
 static constexpr uint64_t OFF_NODE_SET_TRS             = 0x01bbc0e8; // Node::SetTRS(rootNode, pos*, rot*, scale*)
+static constexpr uint64_t OFF_NODE_SET_TRS_LOCAL       = 0x01bc433c; // Node::SetTRSLocal(root, pos*, rot*, scale*) (no child walk!)
+static constexpr uint64_t OFF_NODE_UPDATE_WORLD_MAT    = 0x01bbc5fc; // Node::UpdateWorldMatrix(node)
 static constexpr uint64_t OFF_MODEL_UPDATE_NODE_HIER   = 0x01bbc8b4; // Model::UpdateNodeHierarchy(model, rootNode)
+static constexpr uint64_t OFF_CAR_ENTITY_POST_UPDATE   = 0x00b2e670; // CarEntity::PostUpdate(racer) (visual+audio only)
+static constexpr uint64_t OFF_GM_LOOP_AI_TAIL          = 0x00a4307c; // ldr x8, [x19] (7-vcall tail inside GameModeBase::Update)
+static constexpr uint64_t OFF_GM_LOOP_AI_NEXT          = 0x00a43118; // add x25, x25, #8 (next RacerInfo*)
 static constexpr uint64_t OFF_INGAME_HUD_UPDATE        = 0x00a2e8a0; // InGameHUD::Update(self, dt)
 static constexpr uint64_t OFF_GSLOADING_UPDATE         = 0x00d167c0; // GS_Loading::Update(self) (18-state machine profiler)
 static constexpr uint64_t OFF_GSLOADING_DECAL_CALL     = 0x00d18ec8; // bl 0x5944d0 inside GS_Loading::Render
@@ -179,6 +193,7 @@ enum class SimTier : uint8_t {
 struct AiSlot {
     void*    ctrl;
     void*    racer;
+    void*    vis_cached;
     float    dist2;
     uint32_t pending_ms;
     uint32_t stats_pending_ms;
@@ -531,6 +546,10 @@ static uint64_t g_prof_tween_us  = 0;
 static uint64_t g_prof_light_us  = 0;
 static uint64_t g_prof_rpass_us  = 0;
 static uint64_t g_prof_rflush_us = 0;
+static uint64_t g_prof_rpcull_us = 0;
+static uint64_t g_prof_sort_us   = 0;
+static int      g_last_rp_objs   = 0;
+static int      g_last_rp_kept   = 0;
 static uint64_t g_prof_glrend_us = 0;
 static void*    g_minimap_last_gmr = nullptr;
 static uint32_t g_gmr_cnt_tick     = 0;
@@ -2283,6 +2302,10 @@ static void reset_race_state(bool restart = false) {
     g_prof_light_us    = 0;
     g_prof_rpass_us    = 0;
     g_prof_rflush_us   = 0;
+    g_prof_rpcull_us   = 0;
+    g_prof_sort_us     = 0;
+    g_last_rp_objs     = 0;
+    g_last_rp_kept     = 0;
     g_prof_glrend_us   = 0;
     g_minimap_last_gmr     = nullptr;
     g_gmr_cnt_tick         = 0;
@@ -2944,6 +2967,7 @@ static void hook_RemoveRacer(void* self, void* racer) {
             a.ever_visible        = 0;
             a.racer               = nullptr;
             a.ctrl                = nullptr;
+            a.vis_cached          = nullptr;
         }
     }
     orig_RemoveRacer(self, racer);
@@ -4199,6 +4223,25 @@ static void hook_TrackPosUpdateSeg(void* mgr, void* entry, uint32_t dt_ms) {
 }
 
 // GameModeBase::+0x2F0 (0x00A44ED8): dynamic_casts info->ctrl to PlayerInputController (only succeeds for player!)
+static uintptr_t gm_ai_tail_decide(void* gameMode, void* info) {
+    const uintptr_t run_pc  = g_base + OFF_GM_LOOP_AI_TAIL + 4u;
+    const uintptr_t skip_pc = g_base + OFF_GM_LOOP_AI_NEXT;
+    if (!is_large_race() || !gameMode || !info) return run_pc;
+    void* player = *(void**)((char*)gameMode + 0x118);
+    void* r      = *(void**)info;
+    if (!r || r == player) return run_pc;
+    int idx = managed_idx(r);
+    if (idx < 0) return run_pc;
+    const auto& a = g_ai[idx];
+    if (a.tier == SimTier::Parked || a.tier == SimTier::Finished) return skip_pc;
+    if (!racer_is_physical(r)) {
+        bool need_2e8 = (*(void**)((char*)info + 0x18) != nullptr) && (((g_sim_tick + a.ordinal) & 7u) == 0u);
+        bool need_308 = (a.selected_for_render != 0) && (((g_sim_tick + a.ordinal) & 15u) == 0u);
+        if (!need_2e8 && !need_308) return skip_pc;
+    }
+    return run_pc;
+}
+
 static FnCheckCloseOvertake orig_GmPlayerCtrl = nullptr;
 static void hook_GmPlayerCtrl(void* gameMode, void* info, uint32_t dt) {
     if (is_large_race() && gameMode && info) {
@@ -4358,74 +4401,100 @@ static void select_visible_cohort_for_frame(void* level) {
     struct Candidate { uint32_t priority; int idx; };
     static Candidate close_cands[MAX_TRACKED_AI];
     static Candidate buckets[NUM_BANDS][NUM_SECS][MAX_TRACKED_AI];
+    struct SelResult {
+        uint32_t priority;
+        uint8_t  kind; // 0=skip, 1=close, 2=bucket
+        uint8_t  band;
+        uint8_t  sec;
+        uint8_t  pad;
+    };
+    static SelResult g_sel_res[MAX_TRACKED_AI];
+
     int close_cnt = 0;
     int counts[NUM_BANDS][NUM_SECS]{}, used[NUM_BANDS][NUM_SECS]{};
     int sec_cand[NUM_SECS]{}, sec_sel[NUM_SECS]{};
     int selected = 0, far_sel = 0;
 
-    for (int i = 0; i < g_ai_count; ++i) {
-        auto& a = g_ai[i];
-        a.rendered = false;
-        if (!a.racer || a.racer == focused || a.racer == g_player_racer) continue;
-        a.ever_visible = a.selected_for_render;
-        if (!a.ever_visible) a.tween_valid = 0;
-        a.selected_for_render = 0;
-        a.in_frustum          = 0;
-        a.allow_shadow        = 0;
-        a.allow_refl          = 0;
-        a.allow_fx            = 0;
-        a.allow_lights        = 0;
-        a.target_lod          = 5;
-        float prev_alpha      = (a.fade_alpha >= 0.0f && a.fade_alpha <= 1.0f) ? a.fade_alpha : 1.0f;
-        if (a.tier == SimTier::Parked || a.tier == SimTier::Finished || !entity_is_live(a.racer)) {
-            a.ever_visible = 0;
-            a.fade_alpha   = 1.0f;
-            a.fade_nocoll  = 0;
-            continue;
-        }
-
-        const Vec3f* p = entity_get_pos(a.racer);
-        if (!valid_pos(p)) continue;
-        const Vec3f& dref = fc_on ? cam_pos : *fpos;
-        float dx = p->x - dref.x;
-        float dy = p->y - dref.y;
-        float dz = p->z - dref.z;
-        float d2 = dx * dx + dy * dy + dz * dz;
-        a.dist2 = d2;
-
-        bool in_f = (!frustum || fn_cull_sphere(frustum, p, 4.5f) != 1);
-        a.in_frustum = in_f ? 1 : 0;
-        bool phys = racer_is_physical(a.racer);
-
-        if (fc_on) {
-            // Free Cam: ZERO vehicle fade & ZERO vehicle culling; all distances/LODs
-            // strictly based on the camera position!
-            a.fade_alpha  = 1.0f;
-            a.fade_nocoll = 0;
-            if (d2 < 120.f * 120.f) {
-                close_cands[close_cnt++] = {(uint32_t)(d2 * 64.f), i};
-                continue;
-            }
-        } else {
-            if (d2 > HORIZON_R2) {
+    const Vec3f dref = fc_on ? cam_pos : *fpos;
+    const float fade_r2 = (float)ec.rail_fade_dist_m * (float)ec.rail_fade_dist_m;
+    auto eval_range = [&](int, int beg, int end) {
+        for (int i = beg; i < end; ++i) {
+            g_sel_res[i].kind = 0;
+            auto& a = g_ai[i];
+            a.rendered = false;
+            if (!a.racer || a.racer == focused || a.racer == g_player_racer) continue;
+            a.ever_visible = a.selected_for_render;
+            if (!a.ever_visible) a.tween_valid = 0;
+            a.selected_for_render = 0;
+            a.in_frustum          = 0;
+            a.allow_shadow        = 0;
+            a.allow_refl          = 0;
+            a.allow_fx            = 0;
+            a.allow_lights        = 0;
+            a.target_lod          = 5;
+            float prev_alpha      = (a.fade_alpha >= 0.0f && a.fade_alpha <= 1.0f) ? a.fade_alpha : 1.0f;
+            if (a.tier == SimTier::Parked || a.tier == SimTier::Finished || !entity_is_live(a.racer)) {
                 a.ever_visible = 0;
                 a.fade_alpha   = 1.0f;
                 a.fade_nocoll  = 0;
                 continue;
             }
 
-            // No-Collision Vehicle Fade: applies to BOTH non-physical Rail AI and Invincible Physical AI
-            const float fade_r2 = (float)ec.rail_fade_dist_m * (float)ec.rail_fade_dist_m;
-            if (!phys) {
-                if (d2 > RAIL_MAX_R2) {
+            const Vec3f* p = entity_get_pos(a.racer);
+            if (!valid_pos(p)) continue;
+            float dx = p->x - dref.x;
+            float dy = p->y - dref.y;
+            float dz = p->z - dref.z;
+            float d2 = dx * dx + dy * dy + dz * dz;
+            a.dist2 = d2;
+
+            bool in_f = (!frustum || fn_cull_sphere(frustum, p, 4.5f) != 1);
+            a.in_frustum = in_f ? 1 : 0;
+            bool phys = racer_is_physical(a.racer);
+
+            if (fc_on) {
+                a.fade_alpha  = 1.0f;
+                a.fade_nocoll = 0;
+                if (d2 < 120.f * 120.f) {
+                    g_sel_res[i] = {(uint32_t)(d2 * 64.f), 1, 0, 0, 0};
+                    continue;
+                }
+            } else {
+                if (d2 > HORIZON_R2) {
                     a.ever_visible = 0;
                     a.fade_alpha   = 1.0f;
                     a.fade_nocoll  = 0;
                     continue;
                 }
-                if (ec.rail_fade_enabled) {
-                    float target = compute_nocoll_fade_target(d2, ec);
-                    a.fade_alpha = step_nocoll_fade(prev_alpha, a.fade_nocoll, true, target,
+                if (!phys) {
+                    if (d2 > RAIL_MAX_R2) {
+                        a.ever_visible = 0;
+                        a.fade_alpha   = 1.0f;
+                        a.fade_nocoll  = 0;
+                        continue;
+                    }
+                    if (ec.rail_fade_enabled) {
+                        float target = compute_nocoll_fade_target(d2, ec);
+                        a.fade_alpha = step_nocoll_fade(prev_alpha, a.fade_nocoll, true, target,
+                                                        g_fade_dt_sec, a.ever_visible != 0);
+                        if (a.fade_alpha < 0.015f) {
+                            a.fade_alpha   = 0.0f;
+                            a.ever_visible = 0;
+                            continue;
+                        }
+                    } else {
+                        a.fade_alpha  = 1.0f;
+                        a.fade_nocoll = 0;
+                        if (ec.rail_min_vis_m > 0) {
+                            float hyst_m  = (ec.rail_min_vis_m > 10) ? (float)(ec.rail_min_vis_m - 10) : 0.0f;
+                            float floor_m = a.ever_visible ? hyst_m : (float)ec.rail_min_vis_m;
+                            if (d2 < floor_m * floor_m) continue;
+                        }
+                    }
+                } else if (ec.rail_fade_enabled) {
+                    bool invuln = (d2 <= fade_r2) && racer_is_invulnerable(a.racer);
+                    float target = invuln ? compute_nocoll_fade_target(d2, ec) : 1.0f;
+                    a.fade_alpha = step_nocoll_fade(prev_alpha, a.fade_nocoll, invuln, target,
                                                     g_fade_dt_sec, a.ever_visible != 0);
                     if (a.fade_alpha < 0.015f) {
                         a.fade_alpha   = 0.0f;
@@ -4435,61 +4504,53 @@ static void select_visible_cohort_for_frame(void* level) {
                 } else {
                     a.fade_alpha  = 1.0f;
                     a.fade_nocoll = 0;
-                    if (ec.rail_min_vis_m > 0) {
-                        float hyst_m  = (ec.rail_min_vis_m > 10) ? (float)(ec.rail_min_vis_m - 10) : 0.0f;
-                        float floor_m = a.ever_visible ? hyst_m : (float)ec.rail_min_vis_m;
-                        if (d2 < floor_m * floor_m) continue;
-                    }
                 }
-            } else if (ec.rail_fade_enabled) {
-                bool invuln = (d2 <= fade_r2) && racer_is_invulnerable(a.racer);
-                float target = invuln ? compute_nocoll_fade_target(d2, ec) : 1.0f;
-                a.fade_alpha = step_nocoll_fade(prev_alpha, a.fade_nocoll, invuln, target,
-                                                g_fade_dt_sec, a.ever_visible != 0);
-                if (a.fade_alpha < 0.015f) {
-                    a.fade_alpha   = 0.0f;
-                    a.ever_visible = 0;
+
+                bool close = phys && d2 < 45.f * 45.f;
+                if (!in_f && !close) continue;
+                if (close) {
+                    g_sel_res[i] = {(uint32_t)(d2 * 64.f), 1, 0, 0, 0};
                     continue;
                 }
+            }
+
+            int b = d2 < 80.f * 80.f ? 0 : d2 < 240.f * 240.f ? 1 :
+                    d2 < 600.f * 600.f ? 2 : d2 < 1500.f * 1500.f ? 3 : 4;
+            int sec = 1;
+            if (has_cam_basis) {
+                float rx = p->x - cam_pos.x;
+                float ry = p->y - cam_pos.y;
+                float rz = p->z - cam_pos.z;
+                float zc = fabsf(rx * cam_fwd.x + ry * cam_fwd.y + rz * cam_fwd.z);
+                float xc = rx * cam_side.x + ry * cam_side.y + rz * cam_side.z;
+                float sx = xc / fmaxf(zc, 1.0f);
+                sec = (sx < -0.35f) ? 0 : (sx < 0.0f) ? 1 : (sx < 0.35f) ? 2 : 3;
+            }
+            uint32_t priority;
+            if (b == 0) {
+                float eff_d2 = a.ever_visible ? (d2 * 0.85f) : d2;
+                priority = (uint32_t)(eff_d2 * 64.f);
             } else {
-                a.fade_alpha  = 1.0f;
-                a.fade_nocoll = 0;
+                uint32_t h = (a.ordinal * 2654435761u) >> 2;
+                constexpr uint32_t kHyst = 0x04000000u;
+                priority = a.ever_visible ? (h > kHyst ? h - kHyst : 0u) : h;
             }
-
-            bool close = phys && d2 < 45.f * 45.f;
-            if (!in_f && !close) continue;
-            if (close) {
-                close_cands[close_cnt++] = {(uint32_t)(d2 * 64.f), i};
-                continue;
-            }
+            g_sel_res[i] = {priority, 2, (uint8_t)b, (uint8_t)sec, 0};
         }
-
-        int b = d2 < 80.f * 80.f ? 0 : d2 < 240.f * 240.f ? 1 :
-                d2 < 600.f * 600.f ? 2 : d2 < 1500.f * 1500.f ? 3 : 4;
-        int sec = 1;
-        if (has_cam_basis) {
-            float rx = p->x - cam_pos.x;
-            float ry = p->y - cam_pos.y;
-            float rz = p->z - cam_pos.z;
-            float zc = fabsf(rx * cam_fwd.x + ry * cam_fwd.y + rz * cam_fwd.z);
-            float xc = rx * cam_side.x + ry * cam_side.y + rz * cam_side.z;
-            float sx = xc / fmaxf(zc, 1.0f);
-            sec = (sx < -0.35f) ? 0 : (sx < 0.0f) ? 1 : (sx < 0.35f) ? 2 : 3;
+    };
+    if (ec.mt_worker_enabled && g_ai_count >= 128) {
+        a8mt::parallel_for(g_ai_count, 64, eval_range);
+    } else {
+        eval_range(0, 0, g_ai_count);
+    }
+    for (int i = 0; i < g_ai_count; ++i) {
+        const auto& r = g_sel_res[i];
+        if (r.kind == 1) {
+            close_cands[close_cnt++] = {r.priority, i};
+        } else if (r.kind == 2) {
+            ++sec_cand[r.sec];
+            buckets[r.band][r.sec][counts[r.band][r.sec]++] = {r.priority, i};
         }
-        ++sec_cand[sec];
-
-        // Gentle hysteresis without a hard ever_visible wall: prevents boundary flicker while
-        // letting newly visible branches (parallel roads / broken bridges) populate immediately!
-        uint32_t priority;
-        if (b == 0) {
-            float eff_d2 = a.ever_visible ? (d2 * 0.85f) : d2;
-            priority = (uint32_t)(eff_d2 * 64.f);
-        } else {
-            uint32_t h = (a.ordinal * 2654435761u) >> 2;
-            constexpr uint32_t kHyst = 0x04000000u; // ~6.25% stability cushion
-            priority = a.ever_visible ? (h > kHyst ? h - kHyst : 0u) : h;
-        }
-        buckets[b][sec][counts[b][sec]++] = {priority, i};
     }
 
     auto cmp_cand = [](const void* l, const void* r) {
@@ -4664,7 +4725,7 @@ static void reset_frame_window(uint64_t now) {
     g_tele_frames = g_tele_sim_ticks = g_upd_ticks = g_upd_skipped = 0;
     g_prof_gm_us = g_prof_gmr_us = g_prof_sched_us = g_prof_ai_us = g_prof_tpos_us = g_prof_bullet_us = 0;
     g_prof_frust_us = g_prof_qtot_us = g_prof_rend_us = g_prof_tween_us = g_prof_light_us = 0;
-    g_prof_rpass_us = g_prof_rflush_us = g_prof_glrend_us = 0;
+    g_prof_rpass_us = g_prof_rflush_us = g_prof_glrend_us = g_prof_rpcull_us = g_prof_sort_us = 0;
     g_prof_upd_us = g_prof_visupd_us = 0;
     g_prof_u_vis_us = g_prof_u_f8_us = g_prof_u_e0_us = g_prof_u_fx_us = g_prof_u_post_us = 0;
 }
@@ -4733,11 +4794,13 @@ static void log_render_frame(uint64_t now) {
         float gl_lm  = g_prof_light_us  * inv_f;
         float gl_rp  = g_prof_rpass_us  * inv_f;
         float gl_fq  = g_prof_rflush_us * inv_f;
+        float mt_rc  = g_prof_rpcull_us * inv_f;
+        float mt_so  = g_prof_sort_us   * inv_f;
         float gl_fl  = gl_ms - gl_q;
         if (gl_fl < 0.0f) gl_fl = 0.0f;
         uint32_t fade_subs  = __atomic_exchange_n(&g_fade_sub_cnt,  0u, __ATOMIC_RELAXED);
         uint32_t fade_draws = __atomic_exchange_n(&g_fade_draw_cnt, 0u, __ATOMIC_RELAXED);
-        ENG_DIAG("Perf1024: realFps=%.1f simHz=%.1f inQueue=%d rendered=%d emaMs=%.1f vis=%d/%d far=%d fade(%d+%d/%u/%u) sec(%d/%d/%d/%d->%d/%d/%d/%d) lod(1=%d,2=%d,low=%d) phys=%d(%dHz) rail=%d parked=%d hidP=%d | frameMs(upd=%.1f[vis=%.1f f8=%.1f e0=%.1f fx=%.1f post=%.1f phys=%.1f bt=%.1f tp=%.1f] visU=%.1f gm=%.1f(gmr=%.1f sc=%.1f ai=%.1f) gl=%.1f[q=%.1f sel=%.1f cr=%.1f tw=%.1f lm=%.1f fl=%.1f(rp=%.1f fq=%.1f)] swap=%.1f) updT=%u skip=%u ent=%zu traf=%d(p=%d)/%d glF=%u/%u/%u/%u elapsed=%ums maxDt=%u repark=%u spread=%u overload(rail=%u native=%u) infVis(sw=%u df=%u) elimFix(blk=%u cln=%u) sys(rss=%dMB tex=%d mdl=%d mhz=%d)",
+        ENG_DIAG("Perf1024: realFps=%.1f simHz=%.1f inQueue=%d rendered=%d emaMs=%.1f vis=%d/%d far=%d fade(%d+%d/%u/%u) sec(%d/%d/%d/%d->%d/%d/%d/%d) lod(1=%d,2=%d,low=%d) phys=%d(%dHz) rail=%d parked=%d hidP=%d | frameMs(upd=%.1f[vis=%.1f f8=%.1f e0=%.1f fx=%.1f post=%.1f phys=%.1f bt=%.1f tp=%.1f] visU=%.1f gm=%.1f(gmr=%.1f sc=%.1f ai=%.1f) gl=%.1f[q=%.1f sel=%.1f cr=%.1f tw=%.1f lm=%.1f fl=%.1f(rp=%.1f[rc=%.1f n=%d->%d] fq=%.1f[so=%.1f])] swap=%.1f mt=%d) updT=%u skip=%u ent=%zu traf=%d(p=%d)/%d glF=%u/%u/%u/%u elapsed=%ums maxDt=%u repark=%u spread=%u overload(rail=%u native=%u) infVis(sw=%u df=%u) elimFix(blk=%u cln=%u) sys(rss=%dMB tex=%d mdl=%d mhz=%d)",
                  fps, sim_hz, g_in_queue, g_rendered, g_ema_frame_ms, g_last_vis_cnt, max_vis, g_last_far_cnt,
                  g_last_fade_cnt, g_last_traf_fade_cnt, fade_subs, fade_draws,
                  g_last_sec_cand[0], g_last_sec_cand[1], g_last_sec_cand[2], g_last_sec_cand[3],
@@ -4746,7 +4809,7 @@ static void log_render_frame(uint64_t now) {
                  phys_cnt, ec.exp_phys_hz, rail_cnt, park_cnt, hidden_phys,
                  upd_ms, u_vis, u_f8, u_e0, u_fx, u_post, u_phys, g_prof_bullet_us * inv_f, g_prof_tpos_us * inv_f,
                  g_prof_visupd_us * inv_f, g_prof_gm_us * inv_f, g_prof_gmr_us * inv_f, g_prof_sched_us * inv_f, g_prof_ai_us * inv_f,
-                 gl_ms, gl_q, gl_sel, gl_cr, gl_tw, gl_lm, gl_fl, gl_rp, gl_fq, swap_ms,
+                 gl_ms, gl_q, gl_sel, gl_cr, gl_tw, gl_lm, gl_fl, gl_rp, mt_rc, g_last_rp_objs, g_last_rp_kept, gl_fq, mt_so, swap_ms, ec.mt_worker_enabled,
                  g_upd_ticks, g_upd_skipped, g_last_ent_count, g_last_traf_live, g_last_traf_phys, g_last_traf_cap,
                  (unsigned)g_last_gl_flags[0], (unsigned)g_last_gl_flags[1],
                  (unsigned)g_last_gl_flags[2], (unsigned)g_last_gl_flags[3],
@@ -4860,15 +4923,239 @@ using FnRendererFlush   = void(*)(void* rend);
 static FnSceneRenderPass orig_SceneRenderPass = nullptr;
 static FnRendererFlush   orig_RendererFlush   = nullptr;
 
+static constexpr int MAX_RP_CULL = 32768;
+static void*   g_rp_cull_objs[MAX_RP_CULL];
+static uint8_t g_rp_cull_res[MAX_RP_CULL];
+static uint8_t g_rp_cull_phase[MAX_RP_CULL];
+static void*   g_rp_active_scene = nullptr;
+static uint32_t g_rp_active_pass = 0;
+static int     g_rp_depth        = 0;
+static int     g_rp_cull_cnt     = 0;
+static int     g_rp_cull_cursor  = 0;
+static bool    g_rp_cull_ready   = false;
+
+using FnScenePassBegin = void(*)(void* rend, uint32_t passMask);
+using FnScenePassCull  = uint32_t(*)(void* scene, void* obj);
+static FnScenePassBegin orig_ScenePassBegin = nullptr;
+static FnScenePassCull  orig_ScenePassCull  = nullptr;
+
+static void hook_ScenePassBegin(void* rend, uint32_t passMask) {
+    if (orig_ScenePassBegin) orig_ScenePassBegin(rend, passMask);
+    g_rp_cull_ready = false;
+    if (g_rp_depth != 1 || !g_rp_active_scene || !g_render_level || !is_large_race()) return;
+    if (!g_frame_ecfg.mt_worker_enabled) return;
+    void* scene = g_rp_active_scene;
+    void** list_hdr = (void**)((char*)scene + (size_t)g_rp_active_pass * 0x18u + 0x10u);
+    void** begin = (void**)list_hdr[0];
+    void** end   = (void**)list_hdr[1];
+    if (!begin || end <= begin) return;
+    ptrdiff_t cnt = end - begin;
+    if (cnt < 128 || cnt > MAX_RP_CULL) return;
+    // Pre-clean active camera matrices on main thread once so Scene::IsCulled workers are 100% read-only on cam
+    void** svt = *(void***)scene;
+    void* cam = svt ? ((void*(*)(void*))svt[0x88 / 8])(scene) : nullptr;
+    if (cam) {
+        auto fn_dirty = (uint32_t(*)(void*))(g_base + OFF_CAM_IS_DIRTY);
+        uint32_t dirty = *((uint8_t*)cam + 0x3c) | *((uint8_t*)cam + 0x17c) | (fn_dirty(cam) & 1u);
+        if (dirty) ((void(*)(void*))(g_base + OFF_CAM_UPDATE_MATS))(cam);
+    }
+    auto fn_cull = a8fc::orig_SceneCullModel ? a8fc::orig_SceneCullModel : orig_ScenePassCull;
+    if (!fn_cull) return;
+    const bool fc_mode = a8fc::is_freecam_enabled() && a8fc::g_fc_in_render;
+    uint32_t kept_per_t[a8mt::MAX_THREADS]{};
+    uint64_t t0 = mono_us();
+    if (fc_mode && g_rp_active_pass == 0u) {
+        // Race-free 2-phase mask matching a8fc::hook_SceneCullModel bit-for-bit:
+        //   Phase 1: scene+0x340 = sv & 0x01 for large chunks (>=8m) & vehicles
+        //   Phase 2: scene+0x340 = sv & 0x05 for tiny props (<8m)
+        uint8_t sv_flags = *((uint8_t*)scene + 0x340);
+        uint32_t has_tiny[a8mt::MAX_THREADS]{};
+        *((uint8_t*)scene + 0x340) = (uint8_t)(sv_flags & 0x01u);
+        a8mt::parallel_for((int)cnt, 64, [&](int tid, int b, int e) {
+            uint32_t loc_kept = 0, loc_tiny = 0;
+            for (int k = b; k < e; ++k) {
+                void* obj = begin[k];
+                g_rp_cull_objs[k] = obj;
+                if (!obj) { g_rp_cull_res[k] = 1; g_rp_cull_phase[k] = 0; continue; }
+                void** ovt = *(void***)obj;
+                uint32_t vis = ovt ? ((uint32_t(*)(void*))ovt[0x30 / 8])(obj) : 0u;
+                if (!(vis & 1u)) {
+                    g_rp_cull_res[k] = 1; g_rp_cull_phase[k] = 0;
+                } else {
+                    float rad = *(float*)((char*)obj + 0x14);
+                    bool large_or_veh = a8fc::is_vehicle_model(obj) || !(rad < 8.0f);
+                    if (large_or_veh) {
+                        g_rp_cull_phase[k] = 0;
+                        uint8_t culled = (fn_cull(scene, obj) & 1u) ? 1u : 0u;
+                        g_rp_cull_res[k] = culled;
+                        if (!culled) ++loc_kept;
+                    } else {
+                        g_rp_cull_phase[k] = 1;
+                        ++loc_tiny;
+                    }
+                }
+            }
+            kept_per_t[tid] += loc_kept;
+            has_tiny[tid] = loc_tiny;
+        });
+        uint32_t total_tiny = 0;
+        for (int t = 0; t < a8mt::MAX_THREADS; ++t) total_tiny += has_tiny[t];
+        if (total_tiny > 0u) {
+            *((uint8_t*)scene + 0x340) = (uint8_t)(sv_flags & 0x05u);
+            a8mt::parallel_for((int)cnt, 64, [&](int tid, int b, int e) {
+                uint32_t loc_kept = 0;
+                for (int k = b; k < e; ++k) {
+                    if (g_rp_cull_phase[k] != 1u) continue;
+                    uint8_t culled = (fn_cull(scene, g_rp_cull_objs[k]) & 1u) ? 1u : 0u;
+                    g_rp_cull_res[k] = culled;
+                    if (!culled) ++loc_kept;
+                }
+                kept_per_t[tid] += loc_kept;
+            });
+        }
+        *((uint8_t*)scene + 0x340) = sv_flags;
+    } else if (fc_mode) {
+        // Auxiliary pass in FreeCam: preserve each model's FreeCam distance (+0x18)
+        a8mt::parallel_for((int)cnt, 64, [&](int tid, int b, int e) {
+            uint32_t loc_kept = 0;
+            for (int k = b; k < e; ++k) {
+                void* obj = begin[k];
+                g_rp_cull_objs[k] = obj;
+                if (!obj) { g_rp_cull_res[k] = 1; continue; }
+                void** ovt = *(void***)obj;
+                uint32_t vis = ovt ? ((uint32_t(*)(void*))ovt[0x30 / 8])(obj) : 0u;
+                if (!(vis & 1u)) {
+                    g_rp_cull_res[k] = 1;
+                } else {
+                    float sv_dist = *(float*)((char*)obj + 0x18);
+                    uint8_t culled = (fn_cull(scene, obj) & 1u) ? 1u : 0u;
+                    *(float*)((char*)obj + 0x18) = sv_dist;
+                    g_rp_cull_res[k] = culled;
+                    if (!culled) ++loc_kept;
+                }
+            }
+            kept_per_t[tid] += loc_kept;
+        });
+    } else {
+        a8mt::parallel_for((int)cnt, 64, [&](int tid, int b, int e) {
+            uint32_t loc_kept = 0;
+            for (int k = b; k < e; ++k) {
+                void* obj = begin[k];
+                g_rp_cull_objs[k] = obj;
+                if (!obj) { g_rp_cull_res[k] = 1; continue; }
+                void** ovt = *(void***)obj;
+                uint32_t vis = ovt ? ((uint32_t(*)(void*))ovt[0x30 / 8])(obj) : 0u;
+                if (!(vis & 1u)) {
+                    g_rp_cull_res[k] = 1;
+                } else {
+                    uint8_t culled = (fn_cull(scene, obj) & 1u) ? 1u : 0u;
+                    g_rp_cull_res[k] = culled;
+                    if (!culled) ++loc_kept;
+                }
+            }
+            kept_per_t[tid] += loc_kept;
+        });
+    }
+    g_prof_rpcull_us += mono_us() - t0;
+    if (g_rp_active_pass == 0u) {
+        uint32_t kept = 0;
+        for (int t = 0; t < a8mt::MAX_THREADS; ++t) kept += kept_per_t[t];
+        g_last_rp_objs = (int)cnt;
+        g_last_rp_kept = (int)kept;
+    }
+    g_rp_cull_cnt    = (int)cnt;
+    g_rp_cull_cursor = 0;
+    g_rp_cull_ready  = true;
+}
+
+static uint32_t hook_ScenePassCull(void* scene, void* obj) {
+    if (g_rp_cull_ready && scene == g_rp_active_scene) {
+        int c = g_rp_cull_cursor;
+        while (c < g_rp_cull_cnt && g_rp_cull_objs[c] != obj) ++c;
+        if (c < g_rp_cull_cnt) {
+            g_rp_cull_cursor = c + 1;
+            return g_rp_cull_res[c];
+        }
+    }
+    return orig_ScenePassCull ? orig_ScenePassCull(scene, obj) : 0u;
+}
+
 static void hook_SceneRenderPass(void* scene, uint32_t passId) {
-    int32_t prev_pass = g_cur_render_pass;
+    int32_t prev_pass  = g_cur_render_pass;
+    void*   prev_scene = g_rp_active_scene;
+    uint32_t prev_pid  = g_rp_active_pass;
+    bool    prev_ready = g_rp_cull_ready;
+    int     prev_cnt   = g_rp_cull_cnt;
+    int     prev_cur   = g_rp_cull_cursor;
+    ++g_rp_depth;
     g_cur_render_pass = (int32_t)passId;
+    g_rp_active_scene = scene;
+    g_rp_active_pass  = passId;
+    g_rp_cull_ready   = false;
     a8fc::set_render_pass((int32_t)passId);
     uint64_t t0 = g_render_level ? mono_us() : 0;
     if (orig_SceneRenderPass) orig_SceneRenderPass(scene, passId);
     if (t0) g_prof_rpass_us += mono_us() - t0;
+    --g_rp_depth;
+    g_rp_cull_ready   = prev_ready;
+    g_rp_cull_cnt     = prev_cnt;
+    g_rp_cull_cursor  = prev_cur;
+    g_rp_active_scene = prev_scene;
+    g_rp_active_pass  = prev_pid;
     g_cur_render_pass = prev_pass;
     a8fc::set_render_pass(prev_pass);
+}
+
+// MT-4: Parallel RenderItem* queue sort inside Renderer::FlushQueueInternal (0x1c003b8)
+static constexpr int MAX_SORT_SCRATCH = 32768;
+static void* g_sort_scratch[MAX_SORT_SCRATCH];
+using FnFlushSort = void(*)(void** begin, void** end, void** cmp_pp);
+static FnFlushSort orig_FlushSort = nullptr;
+
+static void hook_FlushQueueSort(void** begin, void** end, void** cmp_pp) {
+    ptrdiff_t n = (begin && end > begin) ? (end - begin) : 0;
+    uint64_t t0 = g_render_level ? mono_us() : 0;
+    if (n > 1 && n <= MAX_SORT_SCRATCH && cmp_pp && g_render_level && is_large_race() && g_frame_ecfg.mt_worker_enabled) {
+        uintptr_t fn = (uintptr_t)(*cmp_pp);
+        if (fn == g_base + OFF_FLUSH_CMP_0) {
+            a8mt::parallel_sort_ptrs(begin, (int)n, g_sort_scratch, true, [](void* a, void* b) {
+                int32_t la = *(const int32_t*)((const char*)a + 0x250);
+                int32_t lb = *(const int32_t*)((const char*)b + 0x250);
+                if (la != lb) return la < lb;
+                return *(const uint32_t*)((const char*)a + 0x218) < *(const uint32_t*)((const char*)b + 0x218);
+            });
+            if (t0) g_prof_sort_us += mono_us() - t0;
+            return;
+        } else if (fn == g_base + OFF_FLUSH_CMP_1) {
+            a8mt::parallel_sort_ptrs(begin, (int)n, g_sort_scratch, true, [](void* a, void* b) {
+                int32_t la = *(const int32_t*)((const char*)a + 0x250);
+                int32_t lb = *(const int32_t*)((const char*)b + 0x250);
+                if (la != lb) return la < lb;
+                float da = *(const float*)((const char*)a + 0x230);
+                float db = *(const float*)((const char*)b + 0x230);
+                if (da < db) return true;
+                if (db < da) return false;
+                return *(const uint32_t*)((const char*)a + 0x218) < *(const uint32_t*)((const char*)b + 0x218);
+            });
+            if (t0) g_prof_sort_us += mono_us() - t0;
+            return;
+        } else if (fn == g_base + OFF_FLUSH_CMP_2) {
+            a8mt::parallel_sort_ptrs(begin, (int)n, g_sort_scratch, true, [](void* a, void* b) {
+                int32_t la = *(const int32_t*)((const char*)a + 0x250);
+                int32_t lb = *(const int32_t*)((const char*)b + 0x250);
+                if (la != lb) return la < lb;
+                float da = *(const float*)((const char*)a + 0x230);
+                float db = *(const float*)((const char*)b + 0x230);
+                if (da > db) return true;
+                if (db > da) return false;
+                return *(const uint32_t*)((const char*)a + 0x218) < *(const uint32_t*)((const char*)b + 0x218);
+            });
+            if (t0) g_prof_sort_us += mono_us() - t0;
+            return;
+        }
+    }
+    if (orig_FlushSort) orig_FlushSort(begin, end, cmp_pp);
+    if (t0) g_prof_sort_us += mono_us() - t0;
 }
 
 using FnModelRender = void(*)(void* model);
@@ -5174,7 +5461,36 @@ static void prof_UpdPost(void* lvl) {
         }
     }
     uint64_t t = mono_us();
-    orig_UpdPost(lvl);
+    if (is_large_race() && g_ai_count >= 24 && lvl && *((uint8_t*)lvl + 0x170) == 0) {
+        const uintptr_t car_post_fn = g_base + OFF_CAR_ENTITY_POST_UPDATE;
+        const EngineConfig& ec = g_frame_ecfg;
+        size_t idx_ent = 0;
+        while (true) {
+            void** begin = *(void***)((char*)lvl + 0x128);
+            void** end   = *(void***)((char*)lvl + 0x130);
+            if (!begin || end <= begin || idx_ent >= (size_t)(end - begin)) break;
+            void* ent = begin[idx_ent++];
+            if (!ent) continue;
+            uintptr_t vt = *(uintptr_t*)ent;
+            uintptr_t fn98 = vt ? *(uintptr_t*)(vt + 0x98) : 0;
+            if (!fn98) continue;
+            if (fn98 == car_post_fn) {
+                int ai_i = managed_idx(ent);
+                if (ai_i >= 0) {
+                    const auto& a = g_ai[ai_i];
+                    if (a.tier == SimTier::Parked || a.tier == SimTier::Finished) continue;
+                    if (!racer_is_physical(a.racer) && !a.allow_fx && !a.allow_lights) {
+                        uint32_t vdiv = a.selected_for_render ? visible_rail_div(a, ec)
+                                                              : (ec.hidden_rail_div > 1 ? (uint32_t)ec.hidden_rail_div : 1u);
+                        if (vdiv > 1u && !a.rail_stepped && ((g_sim_tick + a.ordinal) % vdiv) != 0u) continue;
+                    }
+                }
+            }
+            ((void(*)(void*))fn98)(ent);
+        }
+    } else {
+        orig_UpdPost(lvl);
+    }
     g_prof_u_post_us += mono_us() - t;
 }
 
@@ -5392,6 +5708,7 @@ static void hook_GameLevelRender(void* level) {
     log_render_frame(finish / 1000);
 }
 
+static void apply_rail_tween(void* vis, AiSlot& a);
 using FnQueue = void(*)(void*);
 static FnQueue orig_RenderEntityQueue;
 static void hook_RenderEntityQueue(void* level) {
@@ -5413,6 +5730,28 @@ static void hook_RenderEntityQueue(void* level) {
         if (i >= 0 && g_ai[i].selected_for_render) ++g_in_queue;
     }
     g_prof_frust_us += mono_us() - start;
+    // MT-2: Parallel batch 60Hz rail tween + Node::SetTRS + Model::UpdateNodeHierarchy
+    if (g_frame_ecfg.mt_worker_enabled && g_frame_ecfg.vis_rail_tween && g_ai_count > 0) {
+        static int g_mt_tw_idx[MAX_TRACKED_AI];
+        int tw_cnt = 0;
+        for (int i = 0; i < g_ai_count; ++i) {
+            const auto& a = g_ai[i];
+            if (!a.selected_for_render || a.refresh_transform || a.tween_valid < 2 || a.tween_applied_tick == g_sim_tick) continue;
+            if (!a.vis_cached || !a.racer || *(void**)((char*)a.vis_cached + 0x1c8) != a.racer) continue;
+            if (racer_is_physical(a.racer) || visible_rail_div(a, g_frame_ecfg) <= 1u) continue;
+            g_mt_tw_idx[tw_cnt++] = i;
+        }
+        if (tw_cnt >= 64) {
+            uint64_t tw0 = mono_us();
+            a8mt::parallel_for(tw_cnt, 32, [&](int, int b, int e) {
+                for (int k = b; k < e; ++k) {
+                    auto& a = g_ai[g_mt_tw_idx[k]];
+                    apply_rail_tween(a.vis_cached, a);
+                }
+            });
+            g_prof_tween_us += mono_us() - tw0;
+        }
+    }
     orig_RenderEntityQueue(level);
     g_prof_qtot_us += mono_us() - start;
     g_queue_active = false;
@@ -6367,8 +6706,101 @@ static void apply_rail_tween(void* vis, AiSlot& a) {
     } else {
         rot = a.tween_curr_rot;
     }
-    ((void(*)(void*, const Vec3f*, const Quat4f*, const Vec3f*))(g_base + OFF_NODE_SET_TRS))(
-        root, &pos, &rot, &a.tween_scale);
+    bool did_fast_lod5 = false;
+    if (a.target_lod >= 5 && *((uint8_t*)model + 0xc4) != 0) {
+        // Fast path for far single-mesh LOD5 cars: update ONLY root + the 1..2 nodes
+        // actually bound to the active LOD5 submesh(es), skipping ~40 invisible wheel/door nodes!
+        void* def = *(void**)((char*)model + 0x40);
+        char* subs = *(char**)((char*)model + 0x90);
+        if (def && subs) {
+            uintptr_t sb = *(uintptr_t*)((char*)def + 0x128);
+            uintptr_t se = *(uintptr_t*)((char*)def + 0x130);
+            size_t nsub = (se > sb) ? ((se - sb) >> 5) : 0u;
+            int32_t lod = *(int32_t*)((char*)model + 0x88);
+            int32_t lod_off = *(int32_t*)((char*)model + 0x8c);
+            if (lod_off != 0) {
+                lod += lod_off;
+                if (lod < 1) lod = 1;
+                int32_t max_lod = *(int32_t*)((char*)def + 0x140);
+                if (lod > max_lod) lod = max_lod;
+            }
+            if (lod >= 0 && lod <= 6 && nsub > 0u && nsub <= 64u) {
+                void* active_nodes[4];
+                int active_cnt = 0;
+                bool ok = true;
+                for (size_t s = 0; s < nsub && ok; ++s) {
+                    char* slot = subs + s * 0x78u;
+                    if (!*(uint8_t*)(slot + 0x74) || !*(uint8_t*)(slot + 0x75)) continue;
+                    char* mi = *(char**)(slot + 0x38u + (size_t)lod * 8u);
+                    if (!mi || !*(uint8_t*)(mi + 0x58)) continue;
+                    char* mdef = *(char**)(mi + 0x10);
+                    char* pnodes = *(char**)(mi + 0x60);
+                    if (!mdef) { ok = false; break; }
+                    uint32_t nparts = *(uint32_t*)(mdef + 0x0c);
+                    char** parts = *(char***)(mdef + 0x10);
+                    if (!parts || nparts > 8u) { ok = false; break; }
+                    for (uint32_t p = 0; p < nparts && ok; ++p) {
+                        char* part = parts[p];
+                        uint16_t nbones = part ? *(uint16_t*)(part + 0xb2) : 0u;
+                        if (nbones == 0u) continue;
+                        if ((uintptr_t)pnodes < 0x10000000ULL) { ok = false; break; }
+                        void** bnodes = *(void***)(pnodes + (size_t)p * 0x50u + 0x08u);
+                        if (!bnodes) { ok = false; break; }
+                        for (uint16_t b = 0; b < nbones; ++b) {
+                            void* nd = bnodes[b];
+                            if (!nd || nd == root) continue;
+                            bool dup = false;
+                            for (int q = 0; q < active_cnt; ++q) { if (active_nodes[q] == nd) { dup = true; break; } }
+                            if (!dup) {
+                                if (active_cnt >= 4) { ok = false; break; }
+                                active_nodes[active_cnt++] = nd;
+                            }
+                        }
+                    }
+                }
+                if (ok) {
+                    ((void(*)(void*, const Vec3f*, const Quat4f*, const Vec3f*))(g_base + OFF_NODE_SET_TRS_LOCAL))(
+                        root, &pos, &rot, &a.tween_scale);
+                    auto fn_upd_node = (void(*)(void*))(g_base + OFF_NODE_UPDATE_WORLD_MAT);
+                    fn_upd_node(root);
+                    for (int q = 0; q < active_cnt; ++q) {
+                        void* chain[4];
+                        int depth = 0;
+                        void* cur = active_nodes[q];
+                        while (cur && cur != root && depth < 4) {
+                            chain[depth++] = cur;
+                            cur = *(void**)((char*)cur + 0xd8);
+                        }
+                        for (int d = depth - 1; d >= 0; --d) fn_upd_node(chain[d]);
+                    }
+                    did_fast_lod5 = true;
+                }
+            }
+        }
+    }
+    if (!did_fast_lod5) {
+        ((void(*)(void*, const Vec3f*, const Quat4f*, const Vec3f*))(g_base + OFF_NODE_SET_TRS))(
+            root, &pos, &rot, &a.tween_scale);
+    }
+    // Sync 0xa4 so Model::UpdateWorldBounds (0x1bbb750) skips redundant 2nd node walk.
+    uint32_t dirty_ver = *(uint32_t*)((char*)model + 0xa0);
+    *(uint32_t*)((char*)model + 0xa4) = dirty_ver;
+    if (a.target_lod >= 5 && *((uint8_t*)model + 0xc4) != 0) {
+        float r = *(float*)((char*)model + 0x14);
+        if (!(r >= 2.8f && r <= 6.5f)) r = 3.5f;
+        float* mf = (float*)model;
+        mf[0x08 / 4] = pos.x;
+        mf[0x0c / 4] = pos.y;
+        mf[0x10 / 4] = pos.z;
+        mf[0x14 / 4] = r;
+        mf[0x24 / 4] = pos.x - r;
+        mf[0x28 / 4] = pos.y - r;
+        mf[0x2c / 4] = pos.z - r;
+        mf[0x30 / 4] = pos.x + r;
+        mf[0x34 / 4] = pos.y + r;
+        mf[0x38 / 4] = pos.z + r;
+        *(uint32_t*)((char*)model + 0xa8) = dirty_ver;
+    }
     a.tween_applied_tick = g_sim_tick;
 }
 
@@ -6492,6 +6924,7 @@ static void hook_BikeVisRender(void* vis, void* plane) {
         int i = managed_idx(*(void**)((char*)vis + 0x1c8));
         if (i >= 0) {
             auto& a = g_ai[i];
+            a.vis_cached = vis;
             if (!allow_render(vis, a)) return;
             // Temporarily null rider reflection model (+0x388, avoids per-frame heap alloc + full bone copy!)
             // and distant skinned rider model (+0x380, >140m where rider is <6px tall).
@@ -6543,8 +6976,9 @@ static void hook_CarVisRender(void* vis, void* plane) {
         void* racer = *(void**)((char*)vis + 0x1c8);
         int idx = managed_idx(racer);
         if (idx >= 0) {
-            const auto& a = g_ai[idx];
-            if (!allow_render(vis, g_ai[idx])) return;
+            auto& a = g_ai[idx];
+            a.vis_cached = vis;
+            if (!allow_render(vis, a)) return;
 
             // Temporarily cull shadow (+0x60), reflection (+0x48), & secondary glass/overlay (+0x50) on mid/far cars
             // and gate NitroEffects / ExhaustFire / CarLightsDelegate additive billboard overdraw!
@@ -8286,6 +8720,10 @@ static EngineHookStatus install_all(uintptr_t base) {
                                         (void*)hook_LapCheck, (void**)&orig_LapCheck);
     bool gm2e8Ok = a8hook::install_hook((void*)(base + OFF_GAMEMODE_SLOT_2E8),
                                         (void*)hook_GmSlot2e8, (void**)&orig_GmSlot2e8);
+    bool gmTail  = (*(uint32_t*)(base + OFF_GM_LOOP_AI_TAIL) == 0xf9400268u) &&
+        a8hook::install_mid(base + OFF_GM_LOOP_AI_TAIL, a8_gm_tail, a8_gm_tail_end,
+                            (uintptr_t)gm_ai_tail_decide, 0);
+    ENG_LOGI("Route1 gmTail=%d", (int)gmTail);
     bool gmrUpd  = a8hook::install_hook((void*)(base + OFF_GMR_UPDATE),
                                         (void*)hook_GmrUpdate, (void**)&orig_GmrUpdate);
     bool gmrCnt  = a8hook::install_hook((void*)(base + OFF_GMR_COUNT_ACTIVE),
@@ -8368,6 +8806,35 @@ static EngineHookStatus install_all(uintptr_t base) {
         a8hook::install_mid(base + 0x9ef334, a8_decide, a8_decide_end, (uintptr_t)paraboloid_path, 0);
     bool rPass = a8hook::install_hook((void*)(base + OFF_SCENE_RENDER_PASS),
                                       (void*)hook_SceneRenderPass, (void**)&orig_SceneRenderPass);
+    bool rpBeg = *(uint32_t*)(base + OFF_SCENE_PASS_BEGIN_CALL) == 0x9400d39bu &&
+        a8hook::install_short_call((void*)(base + OFF_SCENE_PASS_BEGIN_CALL),
+                                   (void*)hook_ScenePassBegin, (void**)&orig_ScenePassBegin);
+    bool rpCul = *(uint32_t*)(base + OFF_SCENE_PASS_CULL_CALL) == 0x94000066u &&
+        a8hook::install_short_call((void*)(base + OFF_SCENE_PASS_CULL_CALL),
+                                   (void*)hook_ScenePassCull, (void**)&orig_ScenePassCull);
+    bool fqSrt = *(uint32_t*)(base + OFF_FLUSH_SORT_CALL) == 0x9400795du &&
+        a8hook::install_short_call((void*)(base + OFF_FLUSH_SORT_CALL),
+                                   (void*)hook_FlushQueueSort, (void**)&orig_FlushSort);
+    // Eliminate cross-core L3 cache-line bouncing (false sharing) on unused debug stats at [0x28c2b98]
+    struct NopSite { uint64_t off; uint32_t expected; };
+    static constexpr NopSite kPerfCounterNops[] = {
+        { 0x01bbc904, 0xb9000d09u }, // Model::UpdateNodeHierarchy
+        { 0x01bbc658, 0xb9000909u }, // Node::UpdateWorldMatrix
+        { 0x01bbce04, 0xb8286949u }, // Model::RecomputeWorldAABB
+        { 0x01bc6318, 0xb900292au }, // Scene::IsCulled
+        { 0x01bc64ac, 0xb9001909u }, // Scene::IsCulled (culled cnt)
+        { 0x01bb68e4, 0xb900294bu }, // Scene::ScreenSizeCull
+        { 0x01bb6924, 0xb9001d09u }, // Scene::ScreenSizeCull (culled cnt)
+        { 0x01bb6814, 0xb9002909u }, // Scene::OccluderCull
+    };
+    int nops_ok = 0;
+    for (const auto& ns : kPerfCounterNops) {
+        if (*(uint32_t*)(base + ns.off) == ns.expected &&
+            a8hook::patch_insn32((void*)(base + ns.off), 0xD503201Fu)) {
+            ++nops_ok;
+        }
+    }
+    ENG_LOGI("MT hooks rpBeg=%d rpCul=%d fqSrt=%d perfNops=%d/8", (int)rpBeg, (int)rpCul, (int)fqSrt, nops_ok);
     bool rFlsh = a8hook::patch_vtable_slot(base + OFF_RENDERER_VT, 0x158,
                                            (void*)hook_RendererFlush, (void**)&orig_RendererFlush);
     bool rSubm = (*(uintptr_t*)(base + OFF_RENDERER_VT + 0x150) == base + 0x1c00f9c) &&

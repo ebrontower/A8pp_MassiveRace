@@ -59,6 +59,9 @@ asm(R"ARM(
     mov x0, x20
 .elseif \mode == 6
     mov x0, x19
+.elseif \mode == 7
+    mov x0, x19
+    mov x1, x23
 .else
     mov x0, x19
     mov x1, x25
@@ -70,7 +73,7 @@ asm(R"ARM(
     str wzr, [sp, #84]
 .elseif \mode == 2
     str s0, [sp, #192]
-.elseif \mode == 0
+.elseif \mode == 0 || \mode == 7
     str x0, [sp, #128]
 .endif
     ldp q0, q1, [sp, #192]
@@ -107,6 +110,9 @@ asm(R"ARM(
     add sp, sp, #704
 .if \mode == 0
     br x16
+.elseif \mode == 7
+    ldr x8, [x19]
+    br x16
 .elseif \mode == 1
     fcmp s10, #0.0
     nop
@@ -123,6 +129,7 @@ a8relay a8_rail, 1
 a8relay a8_phys, 2
 a8relay a8_hud_ready, 5
 a8relay a8_infect_spread, 6
+a8relay a8_gm_tail, 7
 .purgem a8relay
 
 // Both texture budget calls use x8. BL to this relay supplies the original LR.
@@ -156,6 +163,7 @@ extern const uint8_t a8_texture_size[], a8_texture_size_end[];
 extern const uint8_t a8_hud_ready[], a8_hud_ready_end[];
 extern const uint8_t a8_phys[], a8_phys_end[];
 extern const uint8_t a8_infect_spread[], a8_infect_spread_end[];
+extern const uint8_t a8_gm_tail[], a8_gm_tail_end[];
 }
 
 namespace a8hook {

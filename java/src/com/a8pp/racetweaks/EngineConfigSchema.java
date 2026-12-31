@@ -15,7 +15,7 @@ public final class EngineConfigSchema {
     public static final String GAME_RACE_CFG        = GAME_CFG_DIR + "/a8pp_racetweaks.cfg";
     public static final String GAME_ENGINE_CFG      = GAME_CFG_DIR + "/a8pp_engine.cfg";
 
-    public static final int ENGINE_PARAM_COUNT = 73;
+    public static final int ENGINE_PARAM_COUNT = 74;
 
     // Quick Race preference keys (synced with a8pp_racetweaks.cfg)
     public static final String KEY_RACE_RACERS     = "race_racers";
@@ -399,6 +399,10 @@ public final class EngineConfigSchema {
             "输出性能诊断日志", "将帧率与加载耗时写入游戏目录 a8pp_diag.log", "",
             "Write Diagnostics Log", "Logs FPS & loading timings to game directory a8pp_diag.log", "",
             true, 1, 0, 1, 1),
+        new ParamDef(73, CAT_ADVANCED, "mt_worker_enabled",
+            "多核并行加速（实验）", "启用 3 个后台工作线程（共 4 核并行）处理远景车辆插值矩阵、视锥剔除、场景裁剪与渲染队列排序（避开主线程核心，空闲即休眠）", "",
+            "Multi-Core Worker Pool (Exp)", "Uses 3 background workers (+main = 4 cores, avoiding main thread's core) for parallel rail tween/node matrices, frustum culling, Scene::RenderPass pre-cull & RenderItem sorting", "",
+            true, 1, 0, 1, 1, true, false),
 
         // Group 7: Cheats, Overlay, Cutscene Skip, Autopilot & Cinema Mode (58..71)
         new ParamDef(68, CAT_UTILITY, "floating_overlay_enabled",
