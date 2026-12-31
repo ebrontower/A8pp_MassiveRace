@@ -52,5 +52,10 @@
                 <category android:name="de.robv.android.xposed.category.MODULE_SETTINGS" />
             </intent-filter>
         </activity>
+
+        <provider
+            android:name=".ConfigBridgeProvider"
+            android:authorities="com.a8pp.racetweaks.bridge"
+            android:exported="true" />
     </application>
 </manifest>

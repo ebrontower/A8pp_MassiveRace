@@ -1,8 +1,8 @@
 #pragma once
-// Persistent race tweak settings + full engine/render/rail/physics/HUD tuning config
+// Persistent race tweak settings + full engine/render/rail/physics/HUD/cheat tuning config
 // + thread-safe mutex mailbox for Java -> game-thread updates.
 // Supports unrestricted Racers/Laps, decimal millisecond Elimination Time (elim_ms),
-// Knockdown target limit, Traffic flow count, and 46 runtime engine tuning parameters.
+// Knockdown target limit, Traffic flow count, and 69 runtime engine & cheat parameters.
 
 #include <android/log.h>
 #include <limits.h>
@@ -24,18 +24,18 @@ struct RaceTweaksConfig {
     int64_t gui_ts    = 0; // last applied GUI timestamp to avoid clobbering newer in-game edits
 };
 
-static constexpr int ENGINE_CFG_COUNT = 58;
+static constexpr int ENGINE_CFG_COUNT = 73;
 
 struct EngineConfig {
     // Group 1: Rendering & Visibility
     int32_t max_vis_cars         = 720;   // [0]  16..2048
     int32_t adaptive_vis_enabled = 1;     // [1]  0..1
     int32_t min_vis_cars         = 360;   // [2]  16..2048
-    int32_t far_horizon_m        = 3500;  // [3]  100..10000
+    int32_t far_horizon_m        = 1200;  // [3]  0..2000
 
     // Group 2: Rail Mode Cars
-    int32_t rail_min_vis_m       = 60;    // [4]  0..500
-    int32_t rail_max_vis_m       = 3500;  // [5]  0..10000 (0 = follow far_horizon_m)
+    int32_t rail_min_vis_m       = 60;    // [4]  0..300
+    int32_t rail_max_vis_m       = 1200;  // [5]  0..2000 (0 = follow far_horizon_m)
     int32_t rail_ground_snap     = 1;     // [6]  0..1
     int32_t detach_rail_bullet   = 1;     // [7]  0..1
     int32_t wave_release_ms      = 60;    // [8]  10..500
@@ -44,18 +44,18 @@ struct EngineConfig {
     // Group 3: Active Physics Bubble
     int32_t max_phys_cars        = 112;   // [10] 8..256
     int32_t launch_phys_cars     = 64;    // [11] 8..256
-    int32_t phys_wake_dist_m     = 165;   // [12] 30..500
-    int32_t phys_demote_dist_m   = 215;   // [13] 50..800
-    int32_t behind_demote_dist_m = 38;    // [14] 10..200
+    int32_t phys_wake_dist_m     = 165;   // [12] 30..300
+    int32_t phys_demote_dist_m   = 215;   // [13] 50..500
+    int32_t behind_demote_dist_m = 38;    // [14] 10..150
     int32_t phys_separation      = 1;     // [15] 0..1
 
     // Group 4: Quality, Model LOD & Visual FX
     int32_t high_poly_ai_limit   = 31;    // [16] 0..512
     int32_t lod1_max_cars        = 12;    // [17] 0..128
-    int32_t lod1_dist_m          = 35;    // [18] 5..300
+    int32_t lod1_dist_m          = 35;    // [18] 5..200
     int32_t lod2_max_cars        = 32;    // [19] 0..256
-    int32_t lod2_dist_m          = 75;    // [20] 10..500
-    int32_t wheel_anim_dist_m    = 75;    // [21] 0..500
+    int32_t lod2_dist_m          = 75;    // [20] 10..350
+    int32_t wheel_anim_dist_m    = 75;    // [21] 0..300
     int32_t shadow_max_cars      = 20;    // [22] 0..128
     int32_t refl_max_cars        = 6;     // [23] 0..64
     int32_t fx_max_cars          = 10;    // [24] 0..128
@@ -75,9 +75,9 @@ struct EngineConfig {
     int32_t hud_next_delay_ms    = 3100;  // [36] 0..15000
 
     // Group 6: Traffic System
-    int32_t traffic_max_vis      = 80;    // [37] 0..128
+    int32_t traffic_max_vis      = 80;    // [37] 0..512
     int32_t traffic_max_phys     = 16;    // [38] 0..64
-    int32_t traffic_wake_dist_m  = 95;    // [39] 20..300
+    int32_t traffic_wake_dist_m  = 95;    // [39] 20..250
     int32_t traffic_multilane    = 1;     // [40] 0..1
 
     // Group 7: Advanced Engine & Diagnostics
@@ -88,7 +88,7 @@ struct EngineConfig {
     int32_t diag_log_enabled     = 1;     // [45] 0..1
 
     // Group 8: Distant Visible-Rail Staggered Update & Interpolation
-    int32_t vis_rail_far_m       = 200;   // [46] 50..2000
+    int32_t vis_rail_far_m       = 200;   // [46] 50..1000
     int32_t vis_rail_div         = 3;     // [47] 1..16 (1 = off / full 60Hz)
     int32_t vis_rail_tween       = 1;     // [48] 0..1 (60Hz two-point lerp/nlerp)
 
@@ -107,7 +107,28 @@ struct EngineConfig {
 
     // Group 12: No-Collision Vehicle Smooth Proximity Fade (Rail AI, Invincible Physical AI, Ghost Traffic)
     int32_t rail_fade_enabled    = 1;     // [56] 0..1 (fade no-collision vehicles smoothly between rail_fade_dist_m and rail_min_vis_m)
-    int32_t rail_fade_dist_m     = 100;   // [57] 0..800 (always >= rail_min_vis_m; distance where fade begins)
+    int32_t rail_fade_dist_m     = 100;   // [57] 0..400 (always >= rail_min_vis_m; distance where fade begins)
+
+    // Group 13: Cheats & Physics Fun (Player-scoped, live-tunable)
+    int32_t cheat_god_mode          = 0;   // [58] 0..1 (player immune to crash/flip/takedown/infection wrecks)
+    int32_t cheat_inf_nitro         = 0;   // [59] 0..1 (player infinite nitro + bike supercharge)
+    int32_t cheat_mass_pct          = 100; // [60] 10..5000 (% vehicle weight; >100% rams opponents/traffic flying!)
+    int32_t cheat_instant_kd        = 0;   // [61] 0..1 (touching any AI opponent triggers instant Takedown)
+    int32_t cheat_top_speed_pct     = 100; // [62] 50..300 (% player top speed cap + smooth overdrive)
+    int32_t cheat_accel_pct         = 100; // [63] 50..500 (% player wheel torque, braking & nitro thrust)
+    int32_t cheat_gravity_pct       = 100; // [64] 20..300 (% player gravity scale)
+    int32_t cheat_ai_speed_pct      = 100; // [65] 0..500 (% AI opponent speed scale, both Physics & Rail)
+
+    // Group 14: Pre-Race Cutscene & Countdown Skip (All SP modes, live-tunable)
+    int32_t skip_prerace_cinematic  = 0;   // [66] 0..1 (skip pre-race track flyby CinematicSP on start & restart)
+    int32_t skip_countdown          = 0;   // [67] 0..1 (skip 3-2-1 countdown camera cuts -> instant GO!)
+
+    // Group 15: In-Game Floating Overlay, Autopilot, Hide Game HUD & Cinema Mode
+    int32_t floating_overlay_enabled = 0;  // [68] 0..1 (show draggable floating ball inside game)
+    int32_t autopilot_enabled        = 0;  // [69] 0..1 (vanilla post-finish autopilot)
+    int32_t hide_game_hud            = 0;  // [70] 0..1 (hide all in-game HUD)
+    int32_t cinema_mode              = 0;  // [71] 0..1 (vanilla post-finish EndRace camera + auto hide HUD + autopilot)
+    int32_t freecam_clean_filters    = 1;  // [72] 0..1 (Free Cam blocks transient lens filters while keeping track zone LUTs)
 };
 
 static pthread_mutex_t g_cfg_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -132,28 +153,28 @@ static void ecfg_sanitize(EngineConfig& e) {
     e.max_vis_cars         = clamp_range_i32(e.max_vis_cars, 16, 2048);
     e.adaptive_vis_enabled = clamp_range_i32(e.adaptive_vis_enabled, 0, 1);
     e.min_vis_cars         = clamp_range_i32(e.min_vis_cars, 16, e.max_vis_cars);
-    e.far_horizon_m        = clamp_range_i32(e.far_horizon_m, 100, 10000);
+    e.far_horizon_m        = clamp_range_i32(e.far_horizon_m, 0, 2000);
 
-    e.rail_min_vis_m       = clamp_range_i32(e.rail_min_vis_m, 0, 500);
-    e.rail_max_vis_m       = clamp_range_i32(e.rail_max_vis_m, 0, 10000);
-    e.rail_ground_snap     = clamp_range_i32(e.rail_ground_snap, 0, 1);
-    e.detach_rail_bullet   = clamp_range_i32(e.detach_rail_bullet, 0, 1);
+    e.rail_min_vis_m       = clamp_range_i32(e.rail_min_vis_m, 0, 300);
+    e.rail_max_vis_m       = clamp_range_i32(e.rail_max_vis_m, 0, 2000);
+    e.rail_ground_snap     = 1;
+    e.detach_rail_bullet   = 1;
     e.wave_release_ms      = clamp_range_i32(e.wave_release_ms, 10, 500);
     e.hidden_rail_div      = clamp_range_i32(e.hidden_rail_div, 1, 64);
 
     e.max_phys_cars        = clamp_range_i32(e.max_phys_cars, 8, 256);
     e.launch_phys_cars     = clamp_range_i32(e.launch_phys_cars, 8, 256);
-    e.phys_wake_dist_m     = clamp_range_i32(e.phys_wake_dist_m, 30, 500);
-    e.phys_demote_dist_m   = clamp_range_i32(e.phys_demote_dist_m, e.phys_wake_dist_m + 15, 800);
-    e.behind_demote_dist_m = clamp_range_i32(e.behind_demote_dist_m, 10, 200);
+    e.phys_wake_dist_m     = clamp_range_i32(e.phys_wake_dist_m, 30, 300);
+    e.phys_demote_dist_m   = clamp_range_i32(e.phys_demote_dist_m, e.phys_wake_dist_m + 15, 500);
+    e.behind_demote_dist_m = clamp_range_i32(e.behind_demote_dist_m, 10, 150);
     e.phys_separation      = clamp_range_i32(e.phys_separation, 0, 1);
 
     e.high_poly_ai_limit   = clamp_range_i32(e.high_poly_ai_limit, 0, 512);
     e.lod1_max_cars        = clamp_range_i32(e.lod1_max_cars, 0, 128);
-    e.lod1_dist_m          = clamp_range_i32(e.lod1_dist_m, 5, 300);
+    e.lod1_dist_m          = clamp_range_i32(e.lod1_dist_m, 5, 200);
     e.lod2_max_cars        = clamp_range_i32(e.lod2_max_cars, 0, 256);
-    e.lod2_dist_m          = clamp_range_i32(e.lod2_dist_m, e.lod1_dist_m, 500);
-    e.wheel_anim_dist_m    = clamp_range_i32(e.wheel_anim_dist_m, 0, 500);
+    e.lod2_dist_m          = clamp_range_i32(e.lod2_dist_m, e.lod1_dist_m, 350);
+    e.wheel_anim_dist_m    = clamp_range_i32(e.wheel_anim_dist_m, 0, 300);
     e.shadow_max_cars      = clamp_range_i32(e.shadow_max_cars, 0, 128);
     e.refl_max_cars        = clamp_range_i32(e.refl_max_cars, 0, 64);
     e.fx_max_cars          = clamp_range_i32(e.fx_max_cars, 0, 128);
@@ -171,9 +192,9 @@ static void ecfg_sanitize(EngineConfig& e) {
     e.leaderboard_limit    = clamp_range_i32(e.leaderboard_limit, 8, 128);
     e.hud_next_delay_ms    = clamp_range_i32(e.hud_next_delay_ms, 0, 15000);
 
-    e.traffic_max_vis      = clamp_range_i32(e.traffic_max_vis, 0, 128);
+    e.traffic_max_vis      = clamp_range_i32(e.traffic_max_vis, 0, 512);
     e.traffic_max_phys     = clamp_range_i32(e.traffic_max_phys, 0, 64);
-    e.traffic_wake_dist_m  = clamp_range_i32(e.traffic_wake_dist_m, 20, 300);
+    e.traffic_wake_dist_m  = clamp_range_i32(e.traffic_wake_dist_m, 20, 250);
     e.traffic_multilane    = clamp_range_i32(e.traffic_multilane, 0, 1);
 
     e.large_race_threshold = clamp_range_i32(e.large_race_threshold, 4, 64);
@@ -182,18 +203,34 @@ static void ecfg_sanitize(EngineConfig& e) {
     e.decal_max_inflight   = clamp_range_i32(e.decal_max_inflight, 1, 12);
     e.diag_log_enabled     = clamp_range_i32(e.diag_log_enabled, 0, 1);
 
-    e.vis_rail_far_m       = clamp_range_i32(e.vis_rail_far_m, 50, 2000);
+    e.vis_rail_far_m       = clamp_range_i32(e.vis_rail_far_m, 50, 1000);
     e.vis_rail_div         = clamp_range_i32(e.vis_rail_div, 1, 16);
     e.vis_rail_tween       = clamp_range_i32(e.vis_rail_tween, 0, 1);
     e.exp_phys_hz          = clamp_range_i32(e.exp_phys_hz, 15, 60);
     e.ai_equal_forks       = clamp_range_i32(e.ai_equal_forks, 0, 1);
-    e.rail_smooth_motion   = clamp_range_i32(e.rail_smooth_motion, 0, 1);
+    e.rail_smooth_motion   = 1;
     e.minimap_overview     = clamp_range_i32(e.minimap_overview, 0, 1);
     e.minimap_dot_scale    = clamp_range_i32(e.minimap_dot_scale, 20, 100);
     e.minimap_size_pct     = clamp_range_i32(e.minimap_size_pct, 50, 250);
     e.minimap_max_dots     = clamp_range_i32(e.minimap_max_dots, 16, 2048);
     e.rail_fade_enabled    = clamp_range_i32(e.rail_fade_enabled, 0, 1);
-    e.rail_fade_dist_m     = clamp_range_i32(e.rail_fade_dist_m, e.rail_min_vis_m, 800);
+    e.rail_fade_dist_m     = clamp_range_i32(e.rail_fade_dist_m, e.rail_min_vis_m, 400);
+
+    e.cheat_god_mode          = clamp_range_i32(e.cheat_god_mode, 0, 1);
+    e.cheat_inf_nitro         = clamp_range_i32(e.cheat_inf_nitro, 0, 1);
+    e.cheat_mass_pct          = clamp_range_i32(e.cheat_mass_pct, 10, 5000);
+    e.cheat_instant_kd        = clamp_range_i32(e.cheat_instant_kd, 0, 1);
+    e.cheat_top_speed_pct     = clamp_range_i32(e.cheat_top_speed_pct, 50, 300);
+    e.cheat_accel_pct         = clamp_range_i32(e.cheat_accel_pct, 50, 500);
+    e.cheat_gravity_pct       = clamp_range_i32(e.cheat_gravity_pct, 20, 300);
+    e.cheat_ai_speed_pct      = clamp_range_i32(e.cheat_ai_speed_pct, 0, 500);
+    e.skip_prerace_cinematic  = clamp_range_i32(e.skip_prerace_cinematic, 0, 1);
+    e.skip_countdown          = clamp_range_i32(e.skip_countdown, 0, 1);
+    e.floating_overlay_enabled = clamp_range_i32(e.floating_overlay_enabled, 0, 1);
+    e.autopilot_enabled        = clamp_range_i32(e.autopilot_enabled, 0, 1);
+    e.hide_game_hud            = clamp_range_i32(e.hide_game_hud, 0, 1);
+    e.cinema_mode              = clamp_range_i32(e.cinema_mode, 0, 1);
+    e.freecam_clean_filters    = clamp_range_i32(e.freecam_clean_filters, 0, 1);
 }
 
 static void cfg_set_dir(const char* dir) {
@@ -279,14 +316,32 @@ static void ecfg_apply_array(const int32_t* v, int count) {
     if (count > 55) g_ecfg.minimap_max_dots     = v[55];
     if (count > 56) g_ecfg.rail_fade_enabled    = v[56];
     if (count > 57) g_ecfg.rail_fade_dist_m     = v[57];
+    if (count > 58) g_ecfg.cheat_god_mode          = v[58];
+    if (count > 59) g_ecfg.cheat_inf_nitro         = v[59];
+    if (count > 60) g_ecfg.cheat_mass_pct          = v[60];
+    if (count > 61) g_ecfg.cheat_instant_kd        = v[61];
+    if (count > 62) g_ecfg.cheat_top_speed_pct     = v[62];
+    if (count > 63) g_ecfg.cheat_accel_pct         = v[63];
+    if (count > 64) g_ecfg.cheat_gravity_pct       = v[64];
+    if (count > 65) g_ecfg.cheat_ai_speed_pct      = v[65];
+    if (count > 66) g_ecfg.skip_prerace_cinematic  = v[66];
+    if (count > 67) g_ecfg.skip_countdown          = v[67];
+    if (count > 68) g_ecfg.floating_overlay_enabled = v[68];
+    if (count > 69) g_ecfg.autopilot_enabled        = v[69];
+    if (count > 70) g_ecfg.hide_game_hud            = v[70];
+    if (count > 71) g_ecfg.cinema_mode              = v[71];
+    if (count > 72) g_ecfg.freecam_clean_filters    = v[72];
     ecfg_sanitize(g_ecfg);
     EngineConfig s = g_ecfg;
     pthread_mutex_unlock(&g_cfg_mu);
-    CFG_LOGI("EngineConfig applied: maxVis=%d(adapt=%d,min=%d) far=%dm rail=[%d..%dm,fade=%d@%dm] phys=%d(wake=%d/dem=%d,hz=%d) hud=%d(%d%%) lb=%d",
+    CFG_LOGI("EngineConfig applied: maxVis=%d(adapt=%d,min=%d) far=%dm rail=[%d..%dm,fade=%d@%dm] phys=%d(wake=%d/dem=%d,hz=%d) "
+             "cheats=[god=%d nitro=%d mass=%d%% kd=%d spd=%d%% acc=%d%% grav=%d%% aiSpd=%d%% skipCin=%d skipCd=%d]",
              s.max_vis_cars, s.adaptive_vis_enabled, s.min_vis_cars, s.far_horizon_m,
              s.rail_min_vis_m, s.rail_max_vis_m, s.rail_fade_enabled, s.rail_fade_dist_m,
-             s.max_phys_cars, s.phys_wake_dist_m,
-             s.phys_demote_dist_m, s.exp_phys_hz, s.max_hud_markers, s.hud_marker_scale_pct, s.leaderboard_limit);
+             s.max_phys_cars, s.phys_wake_dist_m, s.phys_demote_dist_m, s.exp_phys_hz,
+             s.cheat_god_mode, s.cheat_inf_nitro, s.cheat_mass_pct, s.cheat_instant_kd,
+             s.cheat_top_speed_pct, s.cheat_accel_pct, s.cheat_gravity_pct, s.cheat_ai_speed_pct,
+             s.skip_prerace_cinematic, s.skip_countdown);
 }
 
 static void ecfg_load() {
@@ -359,9 +414,110 @@ static void ecfg_load() {
         else if (!strcmp(key, "minimap_max_dots"))     g_ecfg.minimap_max_dots = val;
         else if (!strcmp(key, "rail_fade_enabled"))    g_ecfg.rail_fade_enabled = val;
         else if (!strcmp(key, "rail_fade_dist_m"))     g_ecfg.rail_fade_dist_m = val;
+        else if (!strcmp(key, "cheat_god_mode"))          g_ecfg.cheat_god_mode = val;
+        else if (!strcmp(key, "cheat_inf_nitro"))         g_ecfg.cheat_inf_nitro = val;
+        else if (!strcmp(key, "cheat_mass_pct"))          g_ecfg.cheat_mass_pct = val;
+        else if (!strcmp(key, "cheat_instant_kd"))        g_ecfg.cheat_instant_kd = val;
+        else if (!strcmp(key, "cheat_top_speed_pct"))     g_ecfg.cheat_top_speed_pct = val;
+        else if (!strcmp(key, "cheat_accel_pct"))         g_ecfg.cheat_accel_pct = val;
+        else if (!strcmp(key, "cheat_gravity_pct"))       g_ecfg.cheat_gravity_pct = val;
+        else if (!strcmp(key, "cheat_ai_speed_pct"))      g_ecfg.cheat_ai_speed_pct = val;
+        else if (!strcmp(key, "skip_prerace_cinematic"))  g_ecfg.skip_prerace_cinematic = val;
+        else if (!strcmp(key, "skip_countdown"))          g_ecfg.skip_countdown = val;
+        else if (!strcmp(key, "floating_overlay_enabled")) g_ecfg.floating_overlay_enabled = val;
+        else if (!strcmp(key, "autopilot_enabled"))        g_ecfg.autopilot_enabled = val;
+        else if (!strcmp(key, "hide_game_hud"))            g_ecfg.hide_game_hud = val;
+        else if (!strcmp(key, "cinema_mode"))              g_ecfg.cinema_mode = val;
+        else if (!strcmp(key, "freecam_clean_filters"))    g_ecfg.freecam_clean_filters = val;
     }
     fclose(f);
     ecfg_sanitize(g_ecfg);
+    pthread_mutex_unlock(&g_cfg_mu);
+}
+
+static void ecfg_save() {
+    pthread_mutex_lock(&g_cfg_mu);
+    FILE* f = fopen(g_ecfg_path, "w");
+    if (!f) {
+        CFG_LOGW("Failed to save engine config to %s", g_ecfg_path);
+        pthread_mutex_unlock(&g_cfg_mu);
+        return;
+    }
+    const EngineConfig& e = g_ecfg;
+    fprintf(f, "max_vis_cars=%d\n", e.max_vis_cars);
+    fprintf(f, "adaptive_vis_enabled=%d\n", e.adaptive_vis_enabled);
+    fprintf(f, "min_vis_cars=%d\n", e.min_vis_cars);
+    fprintf(f, "far_horizon_m=%d\n", e.far_horizon_m);
+    fprintf(f, "rail_min_vis_m=%d\n", e.rail_min_vis_m);
+    fprintf(f, "rail_max_vis_m=%d\n", e.rail_max_vis_m);
+    fprintf(f, "rail_ground_snap=%d\n", e.rail_ground_snap);
+    fprintf(f, "detach_rail_bullet=%d\n", e.detach_rail_bullet);
+    fprintf(f, "wave_release_ms=%d\n", e.wave_release_ms);
+    fprintf(f, "hidden_rail_div=%d\n", e.hidden_rail_div);
+    fprintf(f, "max_phys_cars=%d\n", e.max_phys_cars);
+    fprintf(f, "launch_phys_cars=%d\n", e.launch_phys_cars);
+    fprintf(f, "phys_wake_dist_m=%d\n", e.phys_wake_dist_m);
+    fprintf(f, "phys_demote_dist_m=%d\n", e.phys_demote_dist_m);
+    fprintf(f, "behind_demote_dist_m=%d\n", e.behind_demote_dist_m);
+    fprintf(f, "phys_separation=%d\n", e.phys_separation);
+    fprintf(f, "high_poly_ai_limit=%d\n", e.high_poly_ai_limit);
+    fprintf(f, "lod1_max_cars=%d\n", e.lod1_max_cars);
+    fprintf(f, "lod1_dist_m=%d\n", e.lod1_dist_m);
+    fprintf(f, "lod2_max_cars=%d\n", e.lod2_max_cars);
+    fprintf(f, "lod2_dist_m=%d\n", e.lod2_dist_m);
+    fprintf(f, "wheel_anim_dist_m=%d\n", e.wheel_anim_dist_m);
+    fprintf(f, "shadow_max_cars=%d\n", e.shadow_max_cars);
+    fprintf(f, "refl_max_cars=%d\n", e.refl_max_cars);
+    fprintf(f, "fx_max_cars=%d\n", e.fx_max_cars);
+    fprintf(f, "lights_max_cars=%d\n", e.lights_max_cars);
+    fprintf(f, "decal_ai_limit=%d\n", e.decal_ai_limit);
+    fprintf(f, "sound_ai_limit=%d\n", e.sound_ai_limit);
+    fprintf(f, "pass_road_refl=%d\n", e.pass_road_refl);
+    fprintf(f, "pass_para_refract=%d\n", e.pass_para_refract);
+    fprintf(f, "pass_shadow_map=%d\n", e.pass_shadow_map);
+    fprintf(f, "ai_blink_max_ms=%d\n", e.ai_blink_max_ms);
+    fprintf(f, "blink_fast_shimmer=%d\n", e.blink_fast_shimmer);
+    fprintf(f, "max_hud_markers=%d\n", e.max_hud_markers);
+    fprintf(f, "hud_marker_scale_pct=%d\n", e.hud_marker_scale_pct);
+    fprintf(f, "leaderboard_limit=%d\n", e.leaderboard_limit);
+    fprintf(f, "hud_next_delay_ms=%d\n", e.hud_next_delay_ms);
+    fprintf(f, "traffic_max_vis=%d\n", e.traffic_max_vis);
+    fprintf(f, "traffic_max_phys=%d\n", e.traffic_max_phys);
+    fprintf(f, "traffic_wake_dist_m=%d\n", e.traffic_wake_dist_m);
+    fprintf(f, "traffic_multilane=%d\n", e.traffic_multilane);
+    fprintf(f, "large_race_threshold=%d\n", e.large_race_threshold);
+    fprintf(f, "ai_interact_cap=%d\n", e.ai_interact_cap);
+    fprintf(f, "sim_catchup_guard=%d\n", e.sim_catchup_guard);
+    fprintf(f, "decal_max_inflight=%d\n", e.decal_max_inflight);
+    fprintf(f, "diag_log_enabled=%d\n", e.diag_log_enabled);
+    fprintf(f, "vis_rail_far_m=%d\n", e.vis_rail_far_m);
+    fprintf(f, "vis_rail_div=%d\n", e.vis_rail_div);
+    fprintf(f, "vis_rail_tween=%d\n", e.vis_rail_tween);
+    fprintf(f, "exp_phys_hz=%d\n", e.exp_phys_hz);
+    fprintf(f, "ai_equal_forks=%d\n", e.ai_equal_forks);
+    fprintf(f, "rail_smooth_motion=%d\n", e.rail_smooth_motion);
+    fprintf(f, "minimap_overview=%d\n", e.minimap_overview);
+    fprintf(f, "minimap_dot_scale=%d\n", e.minimap_dot_scale);
+    fprintf(f, "minimap_size_pct=%d\n", e.minimap_size_pct);
+    fprintf(f, "minimap_max_dots=%d\n", e.minimap_max_dots);
+    fprintf(f, "rail_fade_enabled=%d\n", e.rail_fade_enabled);
+    fprintf(f, "rail_fade_dist_m=%d\n", e.rail_fade_dist_m);
+    fprintf(f, "cheat_god_mode=%d\n", e.cheat_god_mode);
+    fprintf(f, "cheat_inf_nitro=%d\n", e.cheat_inf_nitro);
+    fprintf(f, "cheat_mass_pct=%d\n", e.cheat_mass_pct);
+    fprintf(f, "cheat_instant_kd=%d\n", e.cheat_instant_kd);
+    fprintf(f, "cheat_top_speed_pct=%d\n", e.cheat_top_speed_pct);
+    fprintf(f, "cheat_accel_pct=%d\n", e.cheat_accel_pct);
+    fprintf(f, "cheat_gravity_pct=%d\n", e.cheat_gravity_pct);
+    fprintf(f, "cheat_ai_speed_pct=%d\n", e.cheat_ai_speed_pct);
+    fprintf(f, "skip_prerace_cinematic=%d\n", e.skip_prerace_cinematic);
+    fprintf(f, "skip_countdown=%d\n", e.skip_countdown);
+    fprintf(f, "floating_overlay_enabled=%d\n", e.floating_overlay_enabled);
+    fprintf(f, "autopilot_enabled=%d\n", e.autopilot_enabled);
+    fprintf(f, "hide_game_hud=%d\n", e.hide_game_hud);
+    fprintf(f, "cinema_mode=%d\n", e.cinema_mode);
+    fprintf(f, "freecam_clean_filters=%d\n", e.freecam_clean_filters);
+    fclose(f);
     pthread_mutex_unlock(&g_cfg_mu);
 }
 

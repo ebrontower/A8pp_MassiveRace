@@ -78,6 +78,19 @@ public final class MainActivity extends Activity {
     private int mRaceTraffic = 0;
     private long mRaceTs = 0L;
 
+    // Baseline snapshot (reset on Force Restart & Launch) to highlight modified params by color
+    private final int[] mBaseEngineVals = new int[EngineConfigSchema.ENGINE_PARAM_COUNT];
+    private int mBaseRacers = 0;
+    private int mBaseLaps = 0;
+    private int mBaseElimMs = 0;
+    private int mBaseKnockdown = 0;
+    private int mBaseTraffic = 0;
+    private boolean mTimeFrozen = false;
+    private boolean mRestoreApOnCinemaExit = false;
+    private boolean mRestoreHudOnCinemaExit = false;
+    private int mPreCinemaAutopilot = 0;
+    private int mPreCinemaHideHud = 0;
+
     // User & built-in presets + 1-tap Undo snapshot
     private final UserPresetStore.BuiltinPreset[] mBuiltins = UserPresetStore.getBuiltinPresets();
     private final List<UserPresetStore.UserPreset> mUserPresets = new ArrayList<>();
@@ -104,7 +117,13 @@ public final class MainActivity extends Activity {
     private String mSearchQuery = "";
     private Button mBtnLaunch;
     private Button mBtnSave;
+    private TextView mBtnTimeFreeze;
+    private TextView mBtnQuickCinema;
+    private TextView mBtnQuickOverlay;
+    private TextView mChangeLegend;
     private AlertDialog mManageDialog;
+    private boolean mUiBuilt = false;
+    private final BridgeSyncListener mBridgeListener = new BridgeSyncListener(this);
 
     private final List<ParamRowHolder> mParamRows = new ArrayList<>();
     private final List<CategoryCardHolder> mCategoryCards = new ArrayList<>();
@@ -116,7 +135,14 @@ public final class MainActivity extends Activity {
     // ------------------------------------------------------------------------
     // Named Listener / Runnable Classes (required for d8 --no-desugaring)
     // ------------------------------------------------------------------------
+    private static final class BridgeSyncListener implements Runnable {
+        private final MainActivity act;
+        BridgeSyncListener(MainActivity act) { this.act = act; }
+        @Override public void run() { act.reloadFromPrefsAndRefreshUi(); }
+    }
+
     private static final class CategoryCardHolder {
+        int category = -1;
         LinearLayout cardRoot;
         LinearLayout body;
         TextView arrow;
@@ -127,6 +153,7 @@ public final class MainActivity extends Activity {
         final EngineConfigSchema.ParamDef def;
         final CategoryCardHolder card;
         LinearLayout rowRoot;
+        TextView titleView;
         TextView valuePill;
         SeekBar seekBar;
         Switch toggle;
@@ -143,6 +170,7 @@ public final class MainActivity extends Activity {
         final String title;
         final String keywords;
         LinearLayout rowRoot;
+        TextView titleView;
         TextView valuePill;
 
         RaceRowHolder(int fieldId, String title, String keywords) {
@@ -210,6 +238,9 @@ public final class MainActivity extends Activity {
             else if (actionId == 5) act.showManagePresetsDialog();
             else if (actionId == 6) act.performUndo();
             else if (actionId == 7) act.showLanguagePickerDialog();
+            else if (actionId == 8) act.onToggleTimeFreezeClicked();
+            else if (actionId == 9) act.onToggleQuickOverlayClicked();
+            else if (actionId == 20) act.onToggleQuickCinemaClicked();
             else if (actionId >= 10 && actionId < 20) act.confirmApplyBuiltinPreset(actionId - 10);
         }
     }
@@ -328,6 +359,7 @@ public final class MainActivity extends Activity {
             UserPresetStore.saveAll(act.mPrefs, act.mUserPresets);
             act.rebuildUserPresetChips();
             act.refreshManageDialogIfShowing();
+            act.sendGameBroadcast(EngineConfigSchema.ACTION_LIVE_SYNC, null, false);
             Toast.makeText(act, act.tr("已保存预设「" + name + "」", "Saved preset \"" + name + "\""), Toast.LENGTH_SHORT).show();
         }
     }
@@ -355,6 +387,7 @@ public final class MainActivity extends Activity {
                 UserPresetStore.saveAll(act.mPrefs, act.mUserPresets);
                 act.rebuildUserPresetChips();
                 act.refreshManageDialogIfShowing();
+                act.sendGameBroadcast(EngineConfigSchema.ACTION_LIVE_SYNC, null, false);
                 Toast.makeText(act, act.tr("已重命名为「" + name + "」", "Renamed to \"" + name + "\""), Toast.LENGTH_SHORT).show();
             }
         }
@@ -470,8 +503,15 @@ public final class MainActivity extends Activity {
         @Override
         public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
             if (holder.suppressCallback) return;
+            if (holder.def.index == 71) {
+                act.applyCinemaModeToggle(isChecked);
+                return;
+            }
+            if (holder.def.index == 69) act.mRestoreApOnCinemaExit = false;
+            else if (holder.def.index == 70) act.mRestoreHudOnCinemaExit = false;
             act.mEngineVals[holder.def.index] = isChecked ? 1 : 0;
-            act.saveEngineToPrefs(false);
+            act.saveEngineToPrefs(true);
+            act.onEngineParamEdited(holder.def.index);
         }
     }
 
@@ -510,12 +550,15 @@ public final class MainActivity extends Activity {
             }
             act.mEngineVals[def.index] = val;
             holder.valuePill.setText(act.formatParamValue(def, val));
+            act.updateParamRowStyle(holder);
+            act.updateChangeLegend();
         }
         @Override public void onStartTrackingTouch(SeekBar seekBar) {}
         @Override
         public void onStopTrackingTouch(SeekBar seekBar) {
             act.enforceCoupledBounds(holder.def.index);
-            act.saveEngineToPrefs(false);
+            act.saveEngineToPrefs(true);
+            act.onEngineParamEdited(holder.def.index);
         }
     }
 
@@ -537,7 +580,8 @@ public final class MainActivity extends Activity {
                 act.mEngineVals[def.index] = v;
                 act.refreshSingleParamView(def.index);
                 act.enforceCoupledBounds(def.index);
-                act.saveEngineToPrefs(false);
+                act.saveEngineToPrefs(true);
+                act.onEngineParamEdited(def.index);
             } catch (NumberFormatException ignored) {
                 Toast.makeText(act, act.tr("请输入有效整数", "Please enter a valid integer"), Toast.LENGTH_SHORT).show();
             }
@@ -556,7 +600,8 @@ public final class MainActivity extends Activity {
             act.mEngineVals[def.index] = def.defVal;
             act.refreshSingleParamView(def.index);
             act.enforceCoupledBounds(def.index);
-            act.saveEngineToPrefs(false);
+            act.saveEngineToPrefs(true);
+            act.onEngineParamEdited(def.index);
         }
     }
 
@@ -752,6 +797,10 @@ public final class MainActivity extends Activity {
                 new Thread(new RootStartFallbackTask(act)).start();
                 started = true;
             }
+            act.mTimeFrozen = false;
+            act.mPrefs.edit().putBoolean(EngineConfigSchema.KEY_TIME_FROZEN, false).apply();
+            act.commitCurrentAsBaseline();
+            act.updateQuickLiveControlsUi();
             act.mLaunching = false;
             act.mBtnLaunch.setEnabled(true);
             act.mBtnLaunch.setText(act.tr("⚡ 强退并启动游戏", "⚡ Restart & Launch"));
@@ -766,6 +815,26 @@ public final class MainActivity extends Activity {
     // ------------------------------------------------------------------------
     private int dp(int v) {
         return Math.round(v * mDensity);
+    }
+
+    private static ColorStateList makeSwitchThumbTint() {
+        return new ColorStateList(
+            new int[][] {
+                new int[] { android.R.attr.state_checked },
+                new int[] {}
+            },
+            new int[] { 0xFFFFFFFF, 0xFF55657D }
+        );
+    }
+
+    private static ColorStateList makeSwitchTrackTint(int onTrackColor) {
+        return new ColorStateList(
+            new int[][] {
+                new int[] { android.R.attr.state_checked },
+                new int[] {}
+            },
+            new int[] { onTrackColor, 0xFF1A2433 }
+        );
     }
 
     private GradientDrawable roundRect(int fill, int stroke, int strokeDp, int radiusDp) {
@@ -823,8 +892,11 @@ public final class MainActivity extends Activity {
         if (!changed) return;
 
         boolean[] savedCatExpanded = new boolean[EngineConfigSchema.CATEGORY_TITLES.length];
-        for (int i = 0; i < mCategoryCards.size() && i < savedCatExpanded.length; ++i) {
-            savedCatExpanded[i] = mCategoryCards.get(i).expanded;
+        for (int i = 0; i < mCategoryCards.size(); ++i) {
+            CategoryCardHolder c = mCategoryCards.get(i);
+            if (c.category >= 0 && c.category < savedCatExpanded.length) {
+                savedCatExpanded[c.category] = c.expanded;
+            }
         }
         boolean savedRaceExpanded = (mRaceCard == null) || mRaceCard.expanded;
         int savedScrollY = (mMainScroll != null) ? mMainScroll.getScrollY() : 0;
@@ -851,7 +923,44 @@ public final class MainActivity extends Activity {
         initPreferences();
         loadValuesFromPrefs();
         buildUi(null, null);
+        mUiBuilt = true;
+        ConfigBridgeProvider.setLiveListener(mBridgeListener);
         probeEnvironmentAsync();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (mUiBuilt) {
+            reloadFromPrefsAndRefreshUi();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        ConfigBridgeProvider.setLiveListener(null);
+        dismissManageDialog();
+        super.onDestroy();
+    }
+
+    private void reloadFromPrefsAndRefreshUi() {
+        if (mPrefs == null || !mUiBuilt || isFinishing() || isDestroyed()) return;
+        int[] loaded = EngineConfigSchema.readEngineArray(mPrefs);
+        System.arraycopy(loaded, 0, mEngineVals, 0, mEngineVals.length);
+        mRaceRacers    = mPrefs.getInt(EngineConfigSchema.KEY_RACE_RACERS, 0);
+        mRaceLaps      = mPrefs.getInt(EngineConfigSchema.KEY_RACE_LAPS, 0);
+        mRaceElimMs    = mPrefs.getInt(EngineConfigSchema.KEY_RACE_ELIM_MS, 0);
+        mRaceKnockdown = mPrefs.getInt(EngineConfigSchema.KEY_RACE_KD, 0);
+        mRaceTraffic   = mPrefs.getInt(EngineConfigSchema.KEY_RACE_TRAFFIC, 0);
+        mRaceTs        = mPrefs.getLong(EngineConfigSchema.KEY_RACE_TS, 0L);
+        mUserPresets.clear();
+        mUserPresets.addAll(UserPresetStore.loadAll(mPrefs));
+        mActivePresetId = mPrefs.getString(UserPresetStore.KEY_ACTIVE_PRESET_ID, "");
+        mTimeFrozen = mPrefs.getBoolean(EngineConfigSchema.KEY_TIME_FROZEN, false);
+        refreshAllParamViews();
+        refreshAllRaceViews();
+        rebuildUserPresetChips();
+        refreshManageDialogIfShowing();
     }
 
     @SuppressWarnings("deprecation")
@@ -881,11 +990,185 @@ public final class MainActivity extends Activity {
 
         mLangMode = GuiLang.readMode(mPrefs);
         mIsEn = GuiLang.isEnglish(mLangMode);
+        mTimeFrozen = mPrefs.getBoolean(EngineConfigSchema.KEY_TIME_FROZEN, false);
+        loadOrInitBaseline();
+    }
+
+    private void loadOrInitBaseline() {
+        String engRaw = mPrefs.getString(EngineConfigSchema.KEY_BASELINE_ENGINE, "");
+        String raceRaw = mPrefs.getString(EngineConfigSchema.KEY_BASELINE_RACE, "");
+        if (engRaw == null || engRaw.isEmpty()) {
+            commitCurrentAsBaselineInternal(false);
+            return;
+        }
+        System.arraycopy(mEngineVals, 0, mBaseEngineVals, 0, mBaseEngineVals.length);
+        String[] parts = engRaw.split(",");
+        for (int i = 0; i < parts.length && i < mBaseEngineVals.length; ++i) {
+            try {
+                mBaseEngineVals[i] = Integer.parseInt(parts[i].trim());
+            } catch (NumberFormatException ignored) {}
+        }
+        mBaseRacers = mRaceRacers;
+        mBaseLaps = mRaceLaps;
+        mBaseElimMs = mRaceElimMs;
+        mBaseKnockdown = mRaceKnockdown;
+        mBaseTraffic = mRaceTraffic;
+        if (raceRaw != null && !raceRaw.isEmpty()) {
+            String[] rp = raceRaw.split(",");
+            if (rp.length >= 5) {
+                try {
+                    mBaseRacers = Integer.parseInt(rp[0].trim());
+                    mBaseLaps = Integer.parseInt(rp[1].trim());
+                    mBaseElimMs = Integer.parseInt(rp[2].trim());
+                    mBaseKnockdown = Integer.parseInt(rp[3].trim());
+                    mBaseTraffic = Integer.parseInt(rp[4].trim());
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+    }
+
+    private void commitCurrentAsBaselineInternal(boolean refreshUi) {
+        System.arraycopy(mEngineVals, 0, mBaseEngineVals, 0, mBaseEngineVals.length);
+        mBaseRacers = mRaceRacers;
+        mBaseLaps = mRaceLaps;
+        mBaseElimMs = mRaceElimMs;
+        mBaseKnockdown = mRaceKnockdown;
+        mBaseTraffic = mRaceTraffic;
+
+        StringBuilder eb = new StringBuilder(256);
+        for (int i = 0; i < mBaseEngineVals.length; ++i) {
+            if (i > 0) eb.append(',');
+            eb.append(mBaseEngineVals[i]);
+        }
+        String rb = mBaseRacers + "," + mBaseLaps + "," + mBaseElimMs + "," + mBaseKnockdown + "," + mBaseTraffic;
+        mPrefs.edit()
+            .putString(EngineConfigSchema.KEY_BASELINE_ENGINE, eb.toString())
+            .putString(EngineConfigSchema.KEY_BASELINE_RACE, rb)
+            .apply();
+        if (refreshUi) {
+            updateAllModifiedStyles();
+        }
+    }
+
+    private void commitCurrentAsBaseline() {
+        commitCurrentAsBaselineInternal(true);
+    }
+
+    private void sendGameBroadcast(String action, String extraKey, boolean extraVal) {
+        try {
+            Intent it = new Intent(action);
+            it.setPackage(EngineConfigSchema.TARGET_PKG);
+            if (extraKey != null) it.putExtra(extraKey, extraVal);
+            sendBroadcast(it);
+        } catch (Throwable ignored) {}
+    }
+
+    private void onEngineParamEdited(int idx) {
+        updateAllModifiedStyles();
+        if (idx == 68 || idx == 71) {
+            updateQuickLiveControlsUi();
+            if (idx == 68) {
+                sendGameBroadcast(EngineConfigSchema.ACTION_OVERLAY_STATE, "enabled", mEngineVals[68] != 0);
+            }
+        }
+        sendGameBroadcast(EngineConfigSchema.ACTION_LIVE_SYNC, null, false);
+    }
+
+    private void applyCinemaModeToggle(boolean enable) {
+        if (enable) {
+            mPreCinemaAutopilot = mEngineVals[69];
+            mPreCinemaHideHud   = mEngineVals[70];
+            mRestoreApOnCinemaExit  = (mEngineVals[69] == 0);
+            mRestoreHudOnCinemaExit = (mEngineVals[70] == 0);
+            mEngineVals[71] = 1;
+            mEngineVals[69] = 1;
+            mEngineVals[70] = 1;
+        } else {
+            mEngineVals[71] = 0;
+            if (mRestoreApOnCinemaExit) {
+                mEngineVals[69] = mPreCinemaAutopilot;
+                mRestoreApOnCinemaExit = false;
+            }
+            if (mRestoreHudOnCinemaExit) {
+                mEngineVals[70] = mPreCinemaHideHud;
+                mRestoreHudOnCinemaExit = false;
+            }
+        }
+        refreshSingleParamView(71);
+        refreshSingleParamView(69);
+        refreshSingleParamView(70);
+        saveEngineToPrefs(true);
+        onEngineParamEdited(71);
+    }
+
+    private void onToggleQuickCinemaClicked() {
+        applyCinemaModeToggle(mEngineVals[71] == 0);
+    }
+
+    private void onToggleTimeFreezeClicked() {
+        mTimeFrozen = !mTimeFrozen;
+        mPrefs.edit().putBoolean(EngineConfigSchema.KEY_TIME_FROZEN, mTimeFrozen).commit();
+        updateQuickLiveControlsUi();
+        sendGameBroadcast(EngineConfigSchema.ACTION_TIME_FREEZE, "frozen", mTimeFrozen);
+        Toast.makeText(this, mTimeFrozen
+            ? tr("已发送：时间停止", "Sent: Time Frozen")
+            : tr("已发送：恢复时间", "Sent: Time Resumed"), Toast.LENGTH_SHORT).show();
+    }
+
+    private void onToggleQuickOverlayClicked() {
+        mEngineVals[68] = (mEngineVals[68] == 0) ? 1 : 0;
+        refreshSingleParamView(68);
+        saveEngineToPrefs(true);
+        onEngineParamEdited(68);
+    }
+
+    private void updateQuickLiveControlsUi() {
+        if (mBtnTimeFreeze != null) {
+            if (mTimeFrozen) {
+                mBtnTimeFreeze.setText(tr("恢复时间（已停时）", "Resume Time (Frozen)"));
+                mBtnTimeFreeze.setTextColor(0xFFFFD580);
+                mBtnTimeFreeze.setBackground(roundRect(0xFF331D08, COL_AMBER, 1, 10));
+                mBtnTimeFreeze.setCompoundDrawables(
+                    InGameOverlay.makeSymbolDrawable(false, 0xFFFFD580, dp(13)), null, null, null);
+                mBtnTimeFreeze.setCompoundDrawablePadding(dp(6));
+            } else {
+                mBtnTimeFreeze.setText(tr("时间停止", "Freeze Time"));
+                mBtnTimeFreeze.setTextColor(COL_CYAN);
+                mBtnTimeFreeze.setBackground(roundRect(COL_CYAN_BG, COL_CYAN, 1, 10));
+                mBtnTimeFreeze.setCompoundDrawables(
+                    InGameOverlay.makeSymbolDrawable(true, COL_CYAN, dp(13)), null, null, null);
+                mBtnTimeFreeze.setCompoundDrawablePadding(dp(6));
+            }
+        }
+        if (mBtnQuickCinema != null) {
+            boolean on = mEngineVals[71] != 0;
+            if (on) {
+                mBtnQuickCinema.setText(tr("● 电影：开", "● Cinema: ON"));
+                mBtnQuickCinema.setTextColor(0xFFFFD580);
+                mBtnQuickCinema.setBackground(roundRect(0xFF331D08, COL_AMBER, 1, 10));
+            } else {
+                mBtnQuickCinema.setText(tr("○ 电影模式", "○ Cinema"));
+                mBtnQuickCinema.setTextColor(COL_TEXT_SEC);
+                mBtnQuickCinema.setBackground(roundRect(COL_SURFACE_ALT, COL_BORDER, 1, 10));
+            }
+        }
+        if (mBtnQuickOverlay != null) {
+            boolean on = mEngineVals[68] != 0;
+            if (on) {
+                mBtnQuickOverlay.setText(tr("● 悬浮窗：开", "● Overlay: ON"));
+                mBtnQuickOverlay.setTextColor(COL_GREEN);
+                mBtnQuickOverlay.setBackground(roundRect(COL_GREEN_BG, COL_GREEN, 1, 10));
+            } else {
+                mBtnQuickOverlay.setText(tr("○ 悬浮窗：关", "○ Overlay: OFF"));
+                mBtnQuickOverlay.setTextColor(COL_TEXT_SEC);
+                mBtnQuickOverlay.setBackground(roundRect(COL_SURFACE_ALT, COL_BORDER, 1, 10));
+            }
+        }
     }
 
     private void setActivePresetId(String id) {
         mActivePresetId = (id != null) ? id : "";
-        mPrefs.edit().putString(UserPresetStore.KEY_ACTIVE_PRESET_ID, mActivePresetId).apply();
+        mPrefs.edit().putString(UserPresetStore.KEY_ACTIVE_PRESET_ID, mActivePresetId).commit();
     }
 
     private void saveEngineToPrefs(boolean syncCommit) {
@@ -955,7 +1238,7 @@ public final class MainActivity extends Activity {
         addHSpacer(titleRow, 6);
 
         TextView tvVer = new TextView(this);
-        tvVer.setText(tr("v2.1 控制台", "v2.1 Panel"));
+        tvVer.setText(tr("v2.3 控制台", "v2.3 Panel"));
         tvVer.setTextColor(COL_CYAN);
         tvVer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         tvVer.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
@@ -1008,12 +1291,61 @@ public final class MainActivity extends Activity {
         badgeScroll.addView(badgeRow);
         header.addView(badgeScroll, badgeRowLp);
 
+        // Quick live actions row: Time Freeze/Resume + Floating Overlay toggle
+        LinearLayout quickBar = new LinearLayout(this);
+        quickBar.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams qbLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        qbLp.topMargin = dp(9);
+
+        mBtnTimeFreeze = new TextView(this);
+        mBtnTimeFreeze.setGravity(Gravity.CENTER);
+        mBtnTimeFreeze.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        mBtnTimeFreeze.setTypeface(Typeface.DEFAULT_BOLD);
+        mBtnTimeFreeze.setPadding(dp(10), dp(8), dp(10), dp(8));
+        mBtnTimeFreeze.setOnClickListener(new ActionButtonClick(this, 8));
+        quickBar.addView(mBtnTimeFreeze, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.05f));
+
+        addHSpacer(quickBar, 6);
+
+        mBtnQuickCinema = new TextView(this);
+        mBtnQuickCinema.setGravity(Gravity.CENTER);
+        mBtnQuickCinema.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        mBtnQuickCinema.setTypeface(Typeface.DEFAULT_BOLD);
+        mBtnQuickCinema.setPadding(dp(6), dp(8), dp(6), dp(8));
+        mBtnQuickCinema.setOnClickListener(new ActionButtonClick(this, 20));
+        quickBar.addView(mBtnQuickCinema, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.95f));
+
+        addHSpacer(quickBar, 6);
+
+        mBtnQuickOverlay = new TextView(this);
+        mBtnQuickOverlay.setGravity(Gravity.CENTER);
+        mBtnQuickOverlay.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        mBtnQuickOverlay.setTypeface(Typeface.DEFAULT_BOLD);
+        mBtnQuickOverlay.setPadding(dp(6), dp(8), dp(6), dp(8));
+        mBtnQuickOverlay.setOnClickListener(new ActionButtonClick(this, 9));
+        quickBar.addView(mBtnQuickOverlay, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.95f));
+
+        header.addView(quickBar, qbLp);
+        updateQuickLiveControlsUi();
+
+        // Modified parameter color legend (visible whenever params differ from last game launch)
+        mChangeLegend = new TextView(this);
+        mChangeLegend.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        mChangeLegend.setPadding(dp(10), dp(5), dp(10), dp(5));
+        mChangeLegend.setBackground(roundRect(0xFF111827, COL_BORDER, 1, 8));
+        mChangeLegend.setVisibility(View.GONE);
+        LinearLayout.LayoutParams clLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clLp.topMargin = dp(7);
+        header.addView(mChangeLegend, clLp);
+
         // Search box
         mSearchBox = new EditText(this);
         mSearchBox.setSingleLine(true);
         mSearchBox.setHint(tr(
-            "搜索参数（例如：轨道、渲染、距离、阴影、HUD、交通）",
-            "Search params (e.g. rail, render, distance, shadow, HUD, traffic)"));
+            "搜索参数（例如：无敌、氮气、重量、撞飞、轨道、渲染、HUD）",
+            "Search params (e.g. god, nitro, weight, speed, rail, render, HUD)"));
         mSearchBox.setHintTextColor(COL_TEXT_DIM);
         mSearchBox.setTextColor(COL_TEXT_PRI);
         mSearchBox.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
@@ -1046,14 +1378,25 @@ public final class MainActivity extends Activity {
         // Preset Management Card (User presets + Anti-misclick System presets + Undo)
         content.addView(buildPresetManagementCard());
 
-        for (int cat = 0; cat < EngineConfigSchema.CATEGORY_TITLES.length; ++cat) {
+        int[] catOrder = new int[] {
+            EngineConfigSchema.CAT_UTILITY,
+            EngineConfigSchema.CAT_CHEAT,
+            EngineConfigSchema.CAT_RENDER,
+            EngineConfigSchema.CAT_PHYSICS,
+            EngineConfigSchema.CAT_QUALITY,
+            EngineConfigSchema.CAT_HUD,
+            EngineConfigSchema.CAT_TRAFFIC,
+            EngineConfigSchema.CAT_ADVANCED
+        };
+        for (int ci = 0; ci < catOrder.length; ++ci) {
+            int cat = catOrder[ci];
             boolean expandDefault = (savedCatExpanded != null && cat < savedCatExpanded.length)
                 ? savedCatExpanded[cat]
-                : (cat == EngineConfigSchema.CAT_RENDER);
+                : (cat == EngineConfigSchema.CAT_UTILITY || cat == EngineConfigSchema.CAT_CHEAT || cat == EngineConfigSchema.CAT_RENDER);
             CategoryCardHolder card = buildEngineCategoryCard(cat, expandDefault);
             mCategoryCards.add(card);
             content.addView(card.cardRoot);
-            if (cat == EngineConfigSchema.CAT_RENDER) {
+            if (cat == EngineConfigSchema.CAT_CHEAT) {
                 boolean raceExp = (savedRaceExpanded != null) ? savedRaceExpanded.booleanValue() : true;
                 mRaceCard = buildQuickRaceCard(raceExp);
                 content.addView(mRaceCard.cardRoot);
@@ -1109,6 +1452,7 @@ public final class MainActivity extends Activity {
         root.setOnApplyWindowInsetsListener(new InsetsApplier(this, header, bottomBar));
         setContentView(root);
 
+        updateChangeLegend();
         if (!mSearchQuery.isEmpty()) {
             applySearchFilter(mSearchQuery);
         }
@@ -1371,6 +1715,7 @@ public final class MainActivity extends Activity {
         }
         mHasUndo = false;
         if (mUndoBanner != null) mUndoBanner.setVisibility(View.GONE);
+        onEngineParamEdited(68);
         Toast.makeText(this, tr("已恢复切换前的参数", "Restored previous settings"), Toast.LENGTH_SHORT).show();
     }
 
@@ -1400,6 +1745,7 @@ public final class MainActivity extends Activity {
         refreshAllParamViews();
         rebuildUserPresetChips();
         saveEngineToPrefs(true);
+        onEngineParamEdited(68);
         Toast.makeText(this, tr(
             "已应用系统预设「" + bp.name + "」（可撤回）",
             "Applied built-in \"" + bp.nameEn + "\" (Undo available)"), Toast.LENGTH_SHORT).show();
@@ -1423,6 +1769,7 @@ public final class MainActivity extends Activity {
         }
         setActivePresetId(p.id);
         rebuildUserPresetChips();
+        onEngineParamEdited(68);
         Toast.makeText(this, tr("已应用预设「" + p.name + "」", "Applied preset \"" + p.name + "\""), Toast.LENGTH_SHORT).show();
     }
 
@@ -1584,8 +1931,10 @@ public final class MainActivity extends Activity {
         p.updatedAt = System.currentTimeMillis();
         setActivePresetId(p.id);
         UserPresetStore.saveAll(mPrefs, mUserPresets);
+        commitCurrentAsBaseline();
         rebuildUserPresetChips();
         refreshManageDialogIfShowing();
+        sendGameBroadcast(EngineConfigSchema.ACTION_LIVE_SYNC, null, false);
         Toast.makeText(this, tr("已更新预设「" + p.name + "」", "Updated preset \"" + p.name + "\""), Toast.LENGTH_SHORT).show();
     }
 
@@ -1646,6 +1995,7 @@ public final class MainActivity extends Activity {
             UserPresetStore.saveAll(mPrefs, mUserPresets);
             rebuildUserPresetChips();
             refreshManageDialogIfShowing();
+            sendGameBroadcast(EngineConfigSchema.ACTION_LIVE_SYNC, null, false);
             Toast.makeText(this, tr("已删除预设「" + removedName + "」", "Deleted preset \"" + removedName + "\""), Toast.LENGTH_SHORT).show();
         }
     }
@@ -1860,6 +2210,7 @@ public final class MainActivity extends Activity {
         rebuildUserPresetChips();
         saveEngineToPrefs(true);
         saveRaceToPrefs(true);
+        onEngineParamEdited(68);
         Toast.makeText(this, tr("已重置全部参数为默认（可撤回）", "Reset all settings to default (Undo available)"), Toast.LENGTH_SHORT).show();
     }
 
@@ -1931,6 +2282,12 @@ public final class MainActivity extends Activity {
             EngineConfigSchema.getCategoryTitle(category, mIsEn),
             EngineConfigSchema.getCategorySubtitle(category, mIsEn),
             expandedDefault);
+        card.category = category;
+        if (category == EngineConfigSchema.CAT_UTILITY) {
+            card.cardRoot.setBackground(roundRect(0xFF101C2C, 0xFF1E6E99, 1, 14));
+        } else if (category == EngineConfigSchema.CAT_CHEAT) {
+            card.cardRoot.setBackground(roundRect(0xFF171324, 0xFF8B5CF6, 1, 14));
+        }
 
         boolean first = true;
         for (int i = 0; i < EngineConfigSchema.PARAMS.length; ++i) {
@@ -1951,20 +2308,7 @@ public final class MainActivity extends Activity {
     }
 
     private String formatParamValue(EngineConfigSchema.ParamDef def, int val) {
-        if (def.index == 4 && val == 0) return tr("0 m (不隐藏)", "0 m (Always Show)");
-        if (def.index == 57 && val <= mEngineVals[4]) return val + tr(" m (=最近距离)", " m (=Min Dist)");
-        if (def.index == 5 && val == 0) return tr("跟随渲染距离", "Follow Horizon");
-        if (def.index == 47 && val == 1) return tr("1 x (全速)", "1 x (Full)");
-        if (def.index == 49) {
-            if (val >= 60) return tr("60 Hz (默认)", "60 Hz (Def)");
-            return val + " Hz" + tr(" ⚠", " ⚠");
-        }
-        if ((def.index == 31 || def.index == 33 || def.index == 36) && val == 0) return tr("关闭", "Off");
-        String unit = def.getUnit(mIsEn);
-        if (unit != null && !unit.isEmpty()) {
-            return val + " " + unit;
-        }
-        return String.valueOf(val);
+        return EngineConfigSchema.formatParamValue(def, val, mEngineVals, mIsEn);
     }
 
     private ParamRowHolder buildParamRow(EngineConfigSchema.ParamDef def, CategoryCardHolder card) {
@@ -2001,6 +2345,7 @@ public final class MainActivity extends Activity {
             tvTitle.setTextColor(0xFFFFE4B5);
             tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
             tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
+            holder.titleView = tvTitle;
             titleRow.addView(tvTitle);
 
             TextView badge = new TextView(this);
@@ -2022,6 +2367,7 @@ public final class MainActivity extends Activity {
             tvTitle.setTextColor(COL_TEXT_PRI);
             tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
             tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
+            holder.titleView = tvTitle;
             labelBox.addView(tvTitle);
         }
 
@@ -2041,8 +2387,8 @@ public final class MainActivity extends Activity {
             Switch sw = new Switch(this);
             sw.setChecked(mEngineVals[def.index] != 0);
             if (Build.VERSION.SDK_INT >= 23) {
-                sw.setThumbTintList(ColorStateList.valueOf(def.experimental ? COL_AMBER : COL_CYAN));
-                sw.setTrackTintList(ColorStateList.valueOf(def.experimental ? 0xFF5A3E12 : 0xFF284366));
+                sw.setThumbTintList(makeSwitchThumbTint());
+                sw.setTrackTintList(makeSwitchTrackTint(def.experimental ? COL_AMBER : COL_CYAN));
             }
             sw.setOnCheckedChangeListener(new BoolParamChange(this, holder));
             holder.toggle = sw;
@@ -2081,7 +2427,138 @@ public final class MainActivity extends Activity {
             row.addView(sb, sbLp);
         }
 
+        updateParamRowStyle(holder);
         return holder;
+    }
+
+    private boolean isParamModified(int idx) {
+        return idx >= 0 && idx < mEngineVals.length && mEngineVals[idx] != mBaseEngineVals[idx];
+    }
+
+    private boolean isRaceFieldModified(int fieldId) {
+        switch (fieldId) {
+            case 0: return mRaceRacers != mBaseRacers;
+            case 1: return mRaceLaps != mBaseLaps;
+            case 2: return mRaceElimMs != mBaseElimMs;
+            case 3: return mRaceKnockdown != mBaseKnockdown;
+            case 4: return mRaceTraffic != mBaseTraffic;
+            default: return false;
+        }
+    }
+
+    private void updateParamRowStyle(ParamRowHolder h) {
+        if (h == null || h.rowRoot == null) return;
+        EngineConfigSchema.ParamDef def = h.def;
+        boolean mod = isParamModified(def.index);
+        boolean needRestart = def.requiresRestart;
+
+        if (mod) {
+            int accent = needRestart ? 0xFFFF8C2E : COL_GREEN;
+            int bg     = needRestart ? 0xFF2A1608 : 0xFF0A2318;
+            int pillBg = needRestart ? 0xFF3D200A : 0xFF0E3422;
+            h.rowRoot.setBackground(roundRect(bg, accent, 1, 9));
+            h.rowRoot.setPadding(dp(8), dp(10), dp(8), dp(10));
+            if (h.titleView != null) h.titleView.setTextColor(accent);
+            if (h.valuePill != null) {
+                h.valuePill.setTextColor(accent);
+                h.valuePill.setBackground(roundRect(pillBg, accent, 1, 8));
+            }
+            if (h.toggle != null && Build.VERSION.SDK_INT >= 23) {
+                h.toggle.setThumbTintList(makeSwitchThumbTint());
+                h.toggle.setTrackTintList(makeSwitchTrackTint(accent));
+            }
+            if (h.seekBar != null && Build.VERSION.SDK_INT >= 21) {
+                h.seekBar.setProgressTintList(ColorStateList.valueOf(accent));
+                h.seekBar.setThumbTintList(ColorStateList.valueOf(accent));
+            }
+        } else {
+            if (def.experimental) {
+                h.rowRoot.setBackground(roundRect(0xFF241708, COL_AMBER, 1, 10));
+                h.rowRoot.setPadding(dp(10), dp(10), dp(10), dp(10));
+            } else {
+                h.rowRoot.setBackground(null);
+                h.rowRoot.setPadding(0, dp(10), 0, dp(10));
+            }
+            if (h.titleView != null) h.titleView.setTextColor(def.experimental ? 0xFFFFE4B5 : COL_TEXT_PRI);
+            if (h.valuePill != null) {
+                h.valuePill.setTextColor(def.experimental ? COL_AMBER : COL_CYAN);
+                h.valuePill.setBackground(def.experimental
+                    ? roundRect(0xFF332106, COL_AMBER, 1, 8)
+                    : roundRect(COL_CYAN_BG, 0xFF1A4F73, 1, 8));
+            }
+            if (h.toggle != null && Build.VERSION.SDK_INT >= 23) {
+                h.toggle.setThumbTintList(makeSwitchThumbTint());
+                h.toggle.setTrackTintList(makeSwitchTrackTint(def.experimental ? COL_AMBER : COL_CYAN));
+            }
+            if (h.seekBar != null && Build.VERSION.SDK_INT >= 21) {
+                int accent = def.experimental ? COL_AMBER : COL_CYAN;
+                h.seekBar.setProgressTintList(ColorStateList.valueOf(accent));
+                h.seekBar.setThumbTintList(ColorStateList.valueOf(accent));
+            }
+        }
+    }
+
+    private void updateRaceRowStyle(RaceRowHolder h) {
+        if (h == null || h.rowRoot == null) return;
+        boolean mod = isRaceFieldModified(h.fieldId);
+        if (mod) {
+            int accent = 0xFFFF8C2E;
+            h.rowRoot.setBackground(roundRect(0xFF2A1608, accent, 1, 9));
+            h.rowRoot.setPadding(dp(8), dp(10), dp(8), dp(10));
+            if (h.titleView != null) h.titleView.setTextColor(accent);
+            if (h.valuePill != null) {
+                h.valuePill.setTextColor(accent);
+                h.valuePill.setBackground(roundRect(0xFF3D200A, accent, 1, 8));
+            }
+        } else {
+            h.rowRoot.setBackground(null);
+            h.rowRoot.setPadding(0, dp(10), 0, dp(10));
+            if (h.titleView != null) h.titleView.setTextColor(COL_TEXT_PRI);
+            if (h.valuePill != null) {
+                h.valuePill.setTextColor(COL_AMBER);
+                h.valuePill.setBackground(roundRect(0xFF2B210B, 0xFF755718, 1, 8));
+            }
+        }
+    }
+
+    private void updateChangeLegend() {
+        int liveCnt = 0;
+        int restartCnt = 0;
+        for (int i = 0; i < EngineConfigSchema.PARAMS.length; ++i) {
+            EngineConfigSchema.ParamDef def = EngineConfigSchema.PARAMS[i];
+            if (isParamModified(def.index)) {
+                if (def.requiresRestart) ++restartCnt;
+                else ++liveCnt;
+            }
+        }
+        for (int f = 0; f < 5; ++f) {
+            if (isRaceFieldModified(f)) ++restartCnt;
+        }
+        if (mChangeLegend != null) {
+            if (liveCnt == 0 && restartCnt == 0) {
+                mChangeLegend.setVisibility(View.GONE);
+            } else {
+                mChangeLegend.setVisibility(View.VISIBLE);
+                String text = mIsEn
+                    ? ("Modified — Green: Live (" + liveCnt + ")  ·  Orange: Restart Needed (" + restartCnt + ")")
+                    : ("已改动 — 绿色: 即时生效 (" + liveCnt + ")  ·  橙色: 需重启生效 (" + restartCnt + ")");
+                mChangeLegend.setText(text);
+                mChangeLegend.setTextColor(restartCnt > 0 ? 0xFFFFB86B : COL_GREEN);
+                mChangeLegend.setBackground(roundRect(
+                    restartCnt > 0 ? 0xFF24160A : 0xFF0A2016,
+                    restartCnt > 0 ? 0xFFFF8C2E : COL_GREEN, 1, 8));
+            }
+        }
+    }
+
+    private void updateAllModifiedStyles() {
+        for (int i = 0; i < mParamRows.size(); ++i) {
+            updateParamRowStyle(mParamRows.get(i));
+        }
+        for (int i = 0; i < mRaceRows.size(); ++i) {
+            updateRaceRowStyle(mRaceRows.get(i));
+        }
+        updateChangeLegend();
     }
 
     private int valueToProgress(EngineConfigSchema.ParamDef def, int val) {
@@ -2102,7 +2579,7 @@ public final class MainActivity extends Activity {
             refreshSingleParamView(0);
         }
         if (changedIdx == 12 && mEngineVals[13] < mEngineVals[12] + 15) {
-            mEngineVals[13] = Math.min(800, mEngineVals[12] + 15);
+            mEngineVals[13] = Math.min(500, mEngineVals[12] + 15);
             refreshSingleParamView(13);
         } else if (changedIdx == 13 && mEngineVals[13] < mEngineVals[12] + 15) {
             mEngineVals[12] = Math.max(30, mEngineVals[13] - 15);
@@ -2135,6 +2612,7 @@ public final class MainActivity extends Activity {
                     if (h.seekBar != null) h.seekBar.setProgress(valueToProgress(h.def, mEngineVals[paramIndex]));
                 }
                 h.suppressCallback = false;
+                updateParamRowStyle(h);
                 break;
             }
         }
@@ -2152,7 +2630,10 @@ public final class MainActivity extends Activity {
                 if (h.seekBar != null) h.seekBar.setProgress(valueToProgress(h.def, val));
             }
             h.suppressCallback = false;
+            updateParamRowStyle(h);
         }
+        updateQuickLiveControlsUi();
+        updateChangeLegend();
     }
 
     private void showParamNumberDialog(ParamRowHolder holder) {
@@ -2286,7 +2767,9 @@ public final class MainActivity extends Activity {
             if (h.valuePill != null) {
                 h.valuePill.setText(formatRaceField(h.fieldId));
             }
+            updateRaceRowStyle(h);
         }
+        updateChangeLegend();
     }
 
     private void addRaceRow(CategoryCardHolder card, int fieldId, String title,
@@ -2315,6 +2798,7 @@ public final class MainActivity extends Activity {
         tvT.setTextColor(COL_TEXT_PRI);
         tvT.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         tvT.setTypeface(Typeface.DEFAULT_BOLD);
+        holder.titleView = tvT;
         labels.addView(tvT);
 
         TextView tvD = new TextView(this);
@@ -2360,6 +2844,7 @@ public final class MainActivity extends Activity {
         }
         row.addView(chips, chipsLp);
 
+        updateRaceRowStyle(holder);
         mRaceRows.add(holder);
         card.body.addView(row);
     }
@@ -2559,6 +3044,7 @@ public final class MainActivity extends Activity {
     private void onSaveClicked() {
         saveEngineToPrefs(true);
         if (mRaceTs > 0L) saveRaceToPrefs(true);
+        commitCurrentAsBaseline();
         new Thread(new SaveSyncTask(this)).start();
     }
 

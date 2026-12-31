@@ -69,6 +69,12 @@ static constexpr uint64_t  OFF_CAM_GET_ASPECT          = 0x01baf8d8; // Camera::
 static constexpr uint64_t  OFF_GOT_GL_SHADER_SOURCE    = 0x028c1438; // GOT JUMP_SLOT for glShaderSource
 static constexpr uint64_t  OFF_LOOK_DIR_QUAT           = 0x00438044; // LookDirQuat(lookDir*, upDir*) [sret x8]
 static constexpr uint64_t  OFF_GLOBAL_TRACKPOS_MGR     = 0x028e36c8; // TrackPosMgr* (+0x08 = Track*)
+static constexpr uint64_t  OFF_GLOBAL_WORLD_MGR        = 0x028e3250; // World* (EntityManager)
+static constexpr uint64_t  OFF_WORLD_GET_ENT_COUNT     = 0x01b96d28; // World::GetEntityCount(world)
+static constexpr uint64_t  OFF_WORLD_GET_ENT           = 0x01b96d4c; // World::GetEntity(world, idx)
+static constexpr uint64_t  OFF_VT_RACEPOINT            = 0x02792b38; // RacePoint primary vtable (+0x48 = world Vec3f)
+static constexpr uint64_t  OFF_VT_DECO                 = 0x0278f470; // Deco primary vtable (0x600d48 isType, 0x4d81fc pos+0x48)
+static constexpr uint64_t  OFF_RTTI_DECO               = 0x028e3298; // Deco RTTI type_info (used by Minimap::Init 0xa3edf0)
 static constexpr uint64_t  OFF_TRACKPOS_UPDATE_CALL    = 0x009eaf90; // bl 0x014a417c (TrackPosMgr::Update)
 static constexpr uint64_t  OFF_TRACKPOS_UPDATE_SEG     = 0x014a43d0; // TrackPosMgr::UpdateRacerSegment(mgr, entry, dt)
 static constexpr uintptr_t OFF_WHEEL_VT = 0x27859e0, OFF_REMOVE_CTRL = 0x465d1c;
@@ -124,6 +130,7 @@ static constexpr uint64_t OFF_CAR_VIS_UPDATE_XFORM     = 0x004439d0; // CarVisua
 static constexpr uint64_t OFF_CAR_VIS_SET_DEF          = 0x00443bb0; // VehicleVisualImpl::SetVisualDef(self, def)
 static constexpr uint64_t OFF_BIKE_VIS_SET_DEF         = 0x0051c96c; // BikeVisualImpl::SetVisualDef(self, def)
 static constexpr uint64_t OFF_NODE_SET_TRS             = 0x01bbc0e8; // Node::SetTRS(rootNode, pos*, rot*, scale*)
+static constexpr uint64_t OFF_MODEL_UPDATE_NODE_HIER   = 0x01bbc8b4; // Model::UpdateNodeHierarchy(model, rootNode)
 static constexpr uint64_t OFF_INGAME_HUD_UPDATE        = 0x00a2e8a0; // InGameHUD::Update(self, dt)
 static constexpr uint64_t OFF_GSLOADING_UPDATE         = 0x00d167c0; // GS_Loading::Update(self) (18-state machine profiler)
 static constexpr uint64_t OFF_GSLOADING_DECAL_CALL     = 0x00d18ec8; // bl 0x5944d0 inside GS_Loading::Render
@@ -134,6 +141,13 @@ static constexpr uint64_t OFF_TRAFFIC_UPDATE           = 0x014a5798; // TrafficM
 static constexpr uint64_t OFF_TRAFFIC_CAR_SET_PHYS     = 0x0061c56c; // TrafficCar::SetPhysicsEnabled(car, bool enable)
 static constexpr uintptr_t OFF_TRAFFIC_CAR_VT          = 0x02794058; // TrafficCar primary vtable (+0xF0 Render = 0x0061b478)
 static constexpr uint64_t OFF_TRAFFIC_CAR_RENDER       = 0x0061b478; // TrafficCar::Render(car)
+static constexpr uint64_t OFF_TRAFFIC_TOO_CLOSE_CALL   = 0x0061f8b4; // bl 0x61fa24 inside TrafficPath::Update
+static constexpr uint64_t OFF_TRAFFIC_NODE_VIS         = 0x0061d25c; // TrafficNode::IsVisibleOrNear(payload)
+static constexpr uint64_t OFF_OBSTACLE_RENDER_VSLOT    = 0x0278c4d8; // Obstacle vtable slot -> 0x005d4504
+static constexpr uint64_t OFF_OBSTACLE_RENDER_FN       = 0x005d4504; // Obstacle::Render(obs)
+static constexpr uint64_t OFF_OBSTACLE_DRAW_BASE       = 0x005cff8c; // BaseEntity::Render tail-called by Obstacle::Render
+static constexpr uint64_t OFF_TIME_NOW_US_FN           = 0x01ba2ca4; // jet::GetRealTimeUs()
+static constexpr uint64_t OFF_GLOBAL_GAME_CLOCK_GOT    = 0x028c38b0; // GOT -> GameClock* (+0x88 = time_us)
 static constexpr uint64_t OFF_TRAFFIC_UPDATE_NODE      = 0x0061fbe8; // TrafficPath::UpdateNode(path, node_payload)
 static constexpr uint64_t OFF_NITRO_FX_RENDER          = 0x0042ffe8; // NitroEffects::Render(self, level, isPlayer)
 static constexpr uint64_t OFF_EXHAUST_FX_RENDER        = 0x0042f16c; // ExhaustFireEffects::Render(self)
@@ -203,14 +217,16 @@ struct AiSlot {
     uint32_t map_dur_ms;
     uint8_t  map_tween_valid; // 0 = 60Hz native, 1 = 1 sample, 2 = interpolating prev->curr
     uint8_t  light_inited; // 1 once UpdateLightAndMaterials ran at least once
-    // Smooth rail spline, road-normal orientation & ballistic anti-levitation state
+    // Smooth rail spline, 3D magnetic/road-normal orientation & ballistic anti-levitation state
     float    smooth_z;
     float    smooth_vz;
+    Vec3f    smooth_off;
     Vec3f    smooth_up;
     Quat4f   smooth_rot;
     uint32_t smooth_ms;
     uint8_t  smooth_valid;
     uint8_t  rail_airborne;
+    uint8_t  on_magnetic;
     uint8_t  fade_nocoll;  // 1 once tracking distance fade in no-collision state (rail / invincible)
     float    fade_alpha;   // 1.0 = opaque fast path; (0.0, 1.0) = proximity-fading no-collision vehicle
 };
@@ -534,9 +550,13 @@ struct MinimapDot {
 static_assert(sizeof(MinimapDot) == 0x24, "MinimapDot must be 36 bytes");
 
 struct TrackBoundsCache {
-    bool  valid  = false;
-    bool  logged = false;
+    bool  valid           = false;
+    bool  logged          = false;
+    bool  has_all_rp      = false;
+    bool  has_hm_world    = false;
+    bool  hud_map_cleaned = false;
     float minX = 0.f, maxX = 0.f, minY = 0.f, maxY = 0.f, minZ = 0.f, maxZ = 0.f;
+    float hmMinX = 0.f, hmMaxX = 0.f, hmMinY = 0.f, hmMaxY = 0.f;
 };
 static TrackBoundsCache g_track_bounds;
 struct MinimapVpCache {
@@ -692,22 +712,402 @@ static void reset_probes() {
 }
 
 // ============================================================================
-// Rail-Mode Ground-Snap & Surface-Normal Prober (Prevents Floating & Early Liftoff)
-//  - Casts downward ray from probe_z + 2.5m to probe_z - 8.0m (10.5m span).
-//  - Captures BOTH absolute hit_z AND full 3D hitNormal (r+0x14..0x1c) for free!
-//  - Accepts ramps up to ~65 deg (nz > 0.42f); 8 longitudinal bins x 7 lane buckets
-//    separate narrow ramps from flat side lanes so cars beside ramps never levitate.
+// 3D Vector Helpers & Verified Bullet Collision Material Classification (0x5e3728)
+//  RaycastResult+0x20 material layout:
+//    bits 0..7 : base surface (0x00..0x19 = coll_ground_*, 0x1A..0x26 = coll_wall_*, 0x27 = chassis)
+//    bit 8  (0x0100) = NOWHEELS   bit 9  (0x0200) = NORAIN   bit 10 (0x0400) = RAMP
+//    bit 11 (0x0800) = MAGNET     bit 12 (0x1000) = FLARE    bit 13 (0x2000) = HIGHJUMP
+// ============================================================================
+static constexpr uint32_t MAT_FLAG_NOWHEELS = 0x0100u;
+static constexpr uint32_t MAT_FLAG_RAMP     = 0x0400u;
+static constexpr uint32_t MAT_FLAG_MAGNET   = 0x0800u;
+
+static inline bool mat_is_ground_id(uint32_t mat) {
+    return (mat & 0xFFu) <= 0x19u;
+}
+static inline bool mat_is_magnet(uint32_t mat) {
+    return (mat & MAT_FLAG_MAGNET) != 0u && (mat & MAT_FLAG_NOWHEELS) == 0u;
+}
+static inline Vec3f vec3_add(const Vec3f& a, const Vec3f& b) {
+    return {a.x + b.x, a.y + b.y, a.z + b.z};
+}
+static inline Vec3f vec3_sub(const Vec3f& a, const Vec3f& b) {
+    return {a.x - b.x, a.y - b.y, a.z - b.z};
+}
+static inline Vec3f vec3_scale(const Vec3f& a, float s) {
+    return {a.x * s, a.y * s, a.z * s};
+}
+static inline float vec3_dot(const Vec3f& a, const Vec3f& b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+static inline Vec3f vec3_cross(const Vec3f& a, const Vec3f& b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+static inline Vec3f vec3_norm(const Vec3f& v, const Vec3f& fallback) {
+    float l2 = v.x * v.x + v.y * v.y + v.z * v.z;
+    if (!isfinite(l2) || l2 < 1e-8f) return fallback;
+    float inv = 1.0f / sqrtf(l2);
+    return {v.x * inv, v.y * inv, v.z * inv};
+}
+static inline Vec3f project_onto_plane_3d(const Vec3f& q, const Vec3f& hit_pos,
+                                          const Vec3f& normal, float bias) {
+    float dn = (hit_pos.x - q.x) * normal.x
+             + (hit_pos.y - q.y) * normal.y
+             + (hit_pos.z - q.z) * normal.z;
+    if (!isfinite(dn)) dn = 0.0f;
+    if (dn >  5.5f) dn =  5.5f;
+    if (dn < -5.5f) dn = -5.5f;
+    float s = dn + bias;
+    return {q.x + normal.x * s, q.y + normal.y * s, q.z + normal.z * s};
+}
+static inline Vec3f blend_unit_vec3(const Vec3f& cur, const Vec3f& target,
+                                    float alpha, const Vec3f& axis_hint) {
+    float d = vec3_dot(cur, target);
+    if (d < -0.92f) {
+        Vec3f perp = vec3_norm(vec3_cross(axis_hint, cur), {1.0f, 0.0f, 0.0f});
+        float ang = 3.14159265f * fminf(fmaxf(alpha, 0.0f), 1.0f);
+        float c = cosf(ang), s = sinf(ang);
+        return vec3_norm({cur.x * c + perp.x * s, cur.y * c + perp.y * s, cur.z * c + perp.z * s}, target);
+    }
+    return vec3_norm({
+        cur.x + (target.x - cur.x) * alpha,
+        cur.y + (target.y - cur.y) * alpha,
+        cur.z + (target.z - cur.z) * alpha
+    }, target);
+}
+
+// ============================================================================
+// Level 1: Segment Centerline 3D Surface Frame Prober (Handles 0..360 deg Magnetic Roads!)
+//  - Detects non-horizontal magnetic walls, inverted Mobius ceilings, and circular magnetic tubes
+//    (Sector 8, Terra 9, etc.) via a 2-stage prober:
+//      Stage A: fast 1-ray check along -hint_up (resolves ~90% of normal flat road segments in 1 ray)
+//      Stage B: 8-direction 360-deg radial fan perpendicular to segment tangent (16m range) whenever
+//               Stage A misses, hits a wall, hits MAGNET, hits steep surface, or seg[0x3d]==0.
+//  - Static per (seg, bin[0..3]) cache -> O(1) zero-raycast lookup for all 2,047 cars forever.
+// ============================================================================
+static constexpr uint32_t SEG_SURF_CAP = 8192; // power of 2
+struct SegSurfSample {
+    const void* seg;
+    uint32_t    bin;          // 0..3 along segment
+    Vec3f       spline_pos;   // centerline anchor
+    Vec3f       tangent;      // unit forward tangent T
+    Vec3f       hint_up;      // continuity hint (previous bin/car smooth_up)
+    Vec3f       hit_pos;      // exact 3D road surface point near centerline
+    Vec3f       normal;       // exact 3D outward surface normal (any orientation!)
+    uint32_t    material;     // Bullet surface material + flags
+    float       hit_dist;     // distance from spline_pos to hit_pos
+    bool        done;
+    bool        valid;
+    bool        is_magnetic;  // true if MAGNET flag or steep non-horizontal surface
+    bool        is_tube;      // true if curved magnetic walls wrap around both sides (circular/U tube)
+};
+struct SegSurfProbe {
+    SegSurfSample*   sample;
+    uint8_t          stage;   // 0=idle, 1=Stage A (1 ray), 2=Stage B (8-ray 360 fan)
+    a8hud::SharedPtr ray_a;
+    a8hud::SharedPtr rays_b[8];
+    Vec3f            dirs_b[8];
+    Vec3f            stage_a_hit;
+    Vec3f            stage_a_norm;
+    uint32_t         stage_a_mat;
+    float            stage_a_dist;
+    bool             stage_a_ok;
+    uint32_t         issued;
+};
+static SegSurfSample  g_seg_surf[SEG_SURF_CAP];
+static SegSurfSample* g_seg_surf_req[256];
+static uint32_t       g_seg_surf_push = 0, g_seg_surf_pop = 0;
+static SegSurfProbe   g_seg_surf_probes[8];
+static uint32_t       g_mag_segs_found = 0, g_mag_tubes_found = 0;
+static uint32_t       g_mag_vert_found = 0, g_mag_inv_found = 0;
+
+static void release_seg_surf_probe(SegSurfProbe& p) {
+    if (p.ray_a.pn) ((void(*)(void*))(g_base + 0x433f2c))(&p.ray_a);
+    for (auto& r : p.rays_b) {
+        if (r.pn) ((void(*)(void*))(g_base + 0x433f2c))(&r);
+    }
+    p = {};
+}
+
+static void reset_seg_surf_probes() {
+    for (auto& p : g_seg_surf_probes) release_seg_surf_probe(p);
+    memset(g_seg_surf, 0, sizeof(g_seg_surf));
+    g_seg_surf_push = g_seg_surf_pop = 0;
+    g_mag_segs_found = g_mag_tubes_found = g_mag_vert_found = g_mag_inv_found = 0;
+}
+
+static SegSurfSample* seg_surf_lookup(const void* seg, uint32_t bin) {
+    if (!seg) return nullptr;
+    uint32_t h = (uint32_t)((uintptr_t)seg >> 3) * 2654435761u + bin * 3571u;
+    for (uint32_t i = 0; i < 32; ++i) {
+        auto& s = g_seg_surf[(h + i) & (SEG_SURF_CAP - 1)];
+        if (s.seg == seg && s.bin == bin) return &s;
+        if (!s.seg) return nullptr;
+    }
+    return nullptr;
+}
+
+static SegSurfSample* seg_surf_for(const void* seg, float t, const Vec3f& center,
+                                   const Vec3f& tangent, const Vec3f& hint_up, bool allow_req) {
+    if (!seg) return nullptr;
+    uint32_t bin = t >= 1.f ? 3u : (t <= 0.f ? 0u : (uint32_t)(t * 4.f));
+    if (bin > 3u) bin = 3u;
+    uint32_t h = (uint32_t)((uintptr_t)seg >> 3) * 2654435761u + bin * 3571u;
+    for (uint32_t i = 0; i < 32; ++i) {
+        auto& s = g_seg_surf[(h + i) & (SEG_SURF_CAP - 1)];
+        if (s.seg == seg && s.bin == bin) return &s;
+        if (s.seg) continue;
+        if (!allow_req || g_seg_surf_push - g_seg_surf_pop >= 256u) return nullptr;
+        if (!isfinite(center.x) || !isfinite(center.y) || !isfinite(center.z)) return nullptr;
+        Vec3f best_hint = vec3_norm(hint_up, {0.0f, 0.0f, 1.0f});
+        if (bin > 0u) {
+            if (auto* prev = seg_surf_lookup(seg, bin - 1u)) {
+                if (prev->done && prev->valid) best_hint = prev->normal;
+            }
+        }
+        Vec3f ut = vec3_norm(tangent, {1.0f, 0.0f, 0.0f});
+        s = {seg, bin, center, ut, best_hint, center, best_hint, 0u, 0.0f, false, false, false, false};
+        g_seg_surf_req[g_seg_surf_push++ & 255u] = &s;
+        return &s;
+    }
+    return nullptr;
+}
+
+static void launch_seg_surf_fan(SegSurfProbe& p, void* world, uintptr_t fn_cast) {
+    auto& s = *p.sample;
+    Vec3f T = s.tangent;
+    Vec3f seed = s.hint_up;
+    float dt = vec3_dot(seed, T);
+    if (fabsf(dt) > 0.92f) {
+        seed = (fabsf(T.z) < 0.85f) ? Vec3f{0.0f, 0.0f, 1.0f} : Vec3f{1.0f, 0.0f, 0.0f};
+        dt = vec3_dot(seed, T);
+    }
+    Vec3f U = vec3_norm({seed.x - T.x * dt, seed.y - T.y * dt, seed.z - T.z * dt}, {0.0f, 0.0f, 1.0f});
+    Vec3f V = vec3_norm(vec3_cross(T, U), {1.0f, 0.0f, 0.0f});
+    static constexpr float kCos8[8] = {1.0f, 0.70710678f, 0.0f, -0.70710678f, -1.0f, -0.70710678f, 0.0f, 0.70710678f};
+    static constexpr float kSin8[8] = {0.0f, 0.70710678f, 1.0f,  0.70710678f,  0.0f, -0.70710678f, -1.0f, -0.70710678f};
+    for (int k = 0; k < 8; ++k) {
+        Vec3f dir = vec3_norm({
+            -kCos8[k] * U.x + kSin8[k] * V.x,
+            -kCos8[k] * U.y + kSin8[k] * V.y,
+            -kCos8[k] * U.z + kSin8[k] * V.z
+        }, {0.0f, 0.0f, -1.0f});
+        p.dirs_b[k] = dir;
+        Vec3f from = vec3_sub(s.spline_pos, vec3_scale(dir, 0.5f));
+        Vec3f to   = vec3_add(s.spline_pos, vec3_scale(dir, 16.0f));
+        a8hud::SharedPtr empty{};
+        a8eng_cast_width(fn_cast, &p.rays_b[k], world, &from, &to, &empty);
+    }
+    p.stage = 2;
+    p.issued = g_sim_tick;
+}
+
+static void service_seg_surf_probes() {
+    unsigned quota_a = 6;
+    unsigned quota_b = 2;
+    auto* mgr = *(char**)(g_base + 0x28e32b0);
+    void* world = mgr ? *(void**)(mgr + 0x20) : nullptr;
+    auto* vt = world ? *(uintptr_t**)world : nullptr;
+    bool can_cast = (vt && vt[0xc0 / 8] == g_base + 0x190c5fc);
+
+    for (auto& p : g_seg_surf_probes) {
+        if (p.sample && p.stage == 1) {
+            auto* r = (char*)p.ray_a.px;
+            bool ready = true;
+            if (r && __atomic_load_n((int*)(r + 0x28), __ATOMIC_ACQUIRE) < 1) ready = false;
+            if (!ready && g_sim_tick - p.issued < 60u) continue;
+
+            auto& s = *p.sample;
+            bool seg_allow_rail = (*(const uint8_t*)((const char*)s.seg + 0x3d) != 0);
+            bool resolved_fast = false;
+            if (r && ready && *(void**)r) {
+                float dist = *(float*)(r + 0x24);
+                float nx = *(float*)(r + 0x14), ny = *(float*)(r + 0x18), nz = *(float*)(r + 0x1c);
+                uint32_t mat = *(uint32_t*)(r + 0x20);
+                Vec3f n = vec3_norm({nx, ny, nz}, s.hint_up);
+                Vec3f ray_dir = vec3_scale(s.hint_up, -1.0f);
+                if (dist >= 0.08f && dist <= 10.9f && vec3_dot(n, ray_dir) < -0.25f) {
+                    Vec3f hp{*(float*)(r + 0x08), *(float*)(r + 0x0c), *(float*)(r + 0x10)};
+                    if (!isfinite(hp.x) || !isfinite(hp.y) || !isfinite(hp.z)) {
+                        hp = vec3_add(s.spline_pos, vec3_scale(s.hint_up, 2.0f - dist));
+                    }
+                    bool is_mag = mat_is_magnet(mat);
+                    bool is_gnd = mat_is_ground_id(mat) && (mat & MAT_FLAG_NOWHEELS) == 0u;
+                    if (is_mag || (is_gnd && n.z > 0.45f)) {
+                        p.stage_a_hit  = hp;
+                        p.stage_a_norm = n;
+                        p.stage_a_mat  = mat;
+                        p.stage_a_dist = dist;
+                        p.stage_a_ok   = true;
+                    }
+                    // Fast-path: clearly flat, non-magnetic normal road on an AllowRail segment
+                    float signed_h = vec3_dot(vec3_sub(hp, s.spline_pos), s.hint_up);
+                    if (!is_mag && is_gnd && n.z > 0.80f && s.hint_up.z > 0.90f &&
+                        seg_allow_rail && dist <= 5.5f && signed_h <= 1.85f) {
+                        s.hit_pos     = hp;
+                        s.normal      = n;
+                        s.material    = mat;
+                        s.hit_dist    = fabsf(signed_h);
+                        s.valid       = true;
+                        s.is_magnetic = false;
+                        s.is_tube     = false;
+                        s.done        = true;
+                        resolved_fast = true;
+                    }
+                }
+            }
+            if (resolved_fast) {
+                release_seg_surf_probe(p);
+            } else if (can_cast && quota_b > 0) {
+                // Upgrade to 8-direction 360-degree radial fan!
+                if (p.ray_a.pn) { ((void(*)(void*))(g_base + 0x433f2c))(&p.ray_a); p.ray_a = {}; }
+                --quota_b;
+                launch_seg_surf_fan(p, world, vt[0xc0 / 8]);
+                continue;
+            } else if (!can_cast) {
+                s.done = true;
+                release_seg_surf_probe(p);
+            } else {
+                continue; // wait for next tick's Stage B quota
+            }
+        } else if (p.sample && p.stage == 2) {
+            bool ready = true;
+            for (int k = 0; k < 8; ++k) {
+                auto* r = (char*)p.rays_b[k].px;
+                if (r && __atomic_load_n((int*)(r + 0x28), __ATOMIC_ACQUIRE) < 1) {
+                    ready = false;
+                    break;
+                }
+            }
+            if (!ready && g_sim_tick - p.issued < 60u) continue;
+
+            auto& s = *p.sample;
+            float best_score = -1e9f;
+            bool  found = false;
+            Vec3f best_hp = s.spline_pos;
+            Vec3f best_n  = s.hint_up;
+            uint32_t best_mat = 0u;
+            float best_pdist = 0.0f;
+            int   mag_hits = 0;
+            Vec3f mag_norms[8];
+
+            auto eval_cand = [&](const Vec3f& hp, const Vec3f& n, uint32_t mat,
+                                 float raw_dist, const Vec3f& ray_dir, bool is_fan) {
+                if (vec3_dot(n, ray_dir) >= -0.22f) return;
+                bool is_mag = mat_is_magnet(mat);
+                bool is_gnd = mat_is_ground_id(mat) && (mat & MAT_FLAG_NOWHEELS) == 0u;
+                if (!is_mag && !(is_gnd && n.z > 0.40f)) return;
+                if (is_fan && is_mag && mag_hits < 8) {
+                    mag_norms[mag_hits++] = n;
+                }
+                float align = vec3_dot(n, s.hint_up);
+                Vec3f diff = vec3_sub(hp, s.spline_pos);
+                float pdist = fabsf(vec3_dot(diff, n));
+                float rdist = sqrtf(diff.x * diff.x + diff.y * diff.y + diff.z * diff.z);
+                float score;
+                if (is_mag) {
+                    score = 4.0f + 1.8f * align - 0.14f * pdist - 0.04f * rdist;
+                } else {
+                    if (hp.z > s.spline_pos.z + 2.0f) return; // reject overhead bridge
+                    score = 1.0f + 1.0f * align - 0.18f * rdist;
+                }
+                if (score > best_score) {
+                    best_score = score;
+                    best_hp    = hp;
+                    best_n     = n;
+                    best_mat   = mat;
+                    best_pdist = pdist;
+                    found      = true;
+                }
+            };
+
+            if (p.stage_a_ok) {
+                eval_cand(p.stage_a_hit, p.stage_a_norm, p.stage_a_mat,
+                          p.stage_a_dist, vec3_scale(s.hint_up, -1.0f), false);
+            }
+            for (int k = 0; k < 8; ++k) {
+                auto* r = (char*)p.rays_b[k].px;
+                if (!r || !*(void**)r) continue;
+                if (__atomic_load_n((int*)(r + 0x28), __ATOMIC_ACQUIRE) < 1) continue;
+                float dist = *(float*)(r + 0x24);
+                if (dist < 0.08f || dist > 16.4f) continue;
+                float nx = *(float*)(r + 0x14), ny = *(float*)(r + 0x18), nz = *(float*)(r + 0x1c);
+                uint32_t mat = *(uint32_t*)(r + 0x20);
+                Vec3f n = vec3_norm({nx, ny, nz}, s.hint_up);
+                Vec3f hp{*(float*)(r + 0x08), *(float*)(r + 0x0c), *(float*)(r + 0x10)};
+                if (!isfinite(hp.x) || !isfinite(hp.y) || !isfinite(hp.z)) {
+                    hp = vec3_add(s.spline_pos, vec3_scale(p.dirs_b[k], dist - 0.5f));
+                }
+                eval_cand(hp, n, mat, dist, p.dirs_b[k], true);
+            }
+
+            if (found) {
+                bool is_mag = mat_is_magnet(best_mat) || (best_n.z < 0.72f);
+                // Detect curved magnetic tubes/half-pipes: >= 3 fan rays hit MAGNET and normals
+                // curve significantly away from best_n on both left & right sides (or wrap >= 4 rays)
+                bool is_tube = false;
+                if (is_mag && mag_hits >= 3) {
+                    Vec3f rside = vec3_norm(vec3_cross(s.tangent, best_n), {1.0f, 0.0f, 0.0f});
+                    bool has_l = false, has_r = false;
+                    for (int m = 0; m < mag_hits; ++m) {
+                        float sd = vec3_dot(mag_norms[m], rside);
+                        if (sd >  0.30f) has_l = true;
+                        if (sd < -0.30f) has_r = true;
+                    }
+                    is_tube = (mag_hits >= 4) || (has_l && has_r);
+                }
+                s.hit_pos     = best_hp;
+                s.normal      = best_n;
+                s.material    = best_mat;
+                s.hit_dist    = best_pdist;
+                s.valid       = true;
+                s.is_magnetic = is_mag;
+                s.is_tube     = is_tube;
+                if (is_mag) {
+                    ++g_mag_segs_found;
+                    if (is_tube) ++g_mag_tubes_found;
+                    if (fabsf(best_n.z) < 0.45f) ++g_mag_vert_found;
+                    if (best_n.z < -0.20f) ++g_mag_inv_found;
+                }
+            }
+            s.done = true;
+            release_seg_surf_probe(p);
+        }
+
+        if (!can_cast || !quota_a || g_seg_surf_pop == g_seg_surf_push) continue;
+        auto& s = *g_seg_surf_req[g_seg_surf_pop++ & 255u];
+        --quota_a;
+        p.sample = &s;
+        p.stage  = 1;
+        p.issued = g_sim_tick;
+        Vec3f from = vec3_add(s.spline_pos, vec3_scale(s.hint_up,  2.0f));
+        Vec3f to   = vec3_sub(s.spline_pos, vec3_scale(s.hint_up,  9.0f));
+        a8hud::SharedPtr empty{};
+        a8eng_cast_width(vt[0xc0 / 8], &p.ray_a, world, &from, &to, &empty);
+    }
+}
+
+// ============================================================================
+// Level 2: Per-Lane 3D Ground/Magnetic Surface Prober
+//  - Casts along arbitrary 3D probe_dir (-probe_up on planar/twisted/inverted roads, or radial
+//    outward inside circular magnetic tubes) and validates Bullet surface material (r+0x20).
+//  - 8 longitudinal bins x 7 lane buckets separate narrow ramps, flat side lanes, and tube walls.
 // ============================================================================
 static constexpr uint32_t GROUND_CAP = 16384; // power of 2
 struct GroundSample {
     const void* seg;
     uint32_t    key;   // (bin << 3) | lane_bucket
     Vec3f       probe_pos;
+    Vec3f       probe_dir; // unit ray direction
+    Vec3f       probe_up;  // unit expected surface normal
     float       dz;    // hit_z - probe_pos.z (legacy compat)
-    Vec3f       hit_pos; // exact 3D hit point on road/ramp for continuous tangent-plane projection
+    Vec3f       hit_pos; // exact 3D hit point on road/ramp/magnetic wall/tube
     Vec3f       normal;
+    uint32_t    material;
+    bool        is_radial_tube;
     bool        done;
     bool        has_ground;
+    bool        is_magnetic;
 };
 struct GroundProbe {
     GroundSample*    sample;
@@ -716,9 +1116,9 @@ struct GroundProbe {
     bool             is_cal;
 };
 static GroundSample  g_ground[GROUND_CAP];
-static GroundSample* g_ground_req[128];
+static GroundSample* g_ground_req[256];
 static uint32_t      g_ground_push = 0, g_ground_pop = 0;
-static GroundProbe   g_ground_probes[8];
+static GroundProbe   g_ground_probes[12];
 static float         g_car_z_bias = 0.28f; // player-calibrated car origin height above asphalt
 static bool          g_z_bias_cal = false;
 static bool          g_z_bias_pending = false;
@@ -729,6 +1129,7 @@ static void release_ground_probe(GroundProbe& p) {
 }
 
 static void reset_ground_probes() {
+    reset_seg_surf_probes();
     for (auto& p : g_ground_probes) release_ground_probe(p);
     memset(g_ground, 0, sizeof(g_ground));
     g_ground_push = g_ground_pop = 0;
@@ -737,10 +1138,11 @@ static void reset_ground_probes() {
     g_z_bias_pending = false;
 }
 
-static GroundSample* ground_sample_for(const void* seg, float t, float lane, const Vec3f& shifted) {
+static GroundSample* ground_sample_for_3d(const void* seg, float t, float lane,
+                                          const Vec3f& probe_pos, const Vec3f& probe_dir,
+                                          const Vec3f& probe_up, bool is_radial_tube) {
     unsigned bin = t >= 1.f ? 7u : (t <= 0.f ? 0u : (unsigned)(t * 8.f));
     if (bin > 7u) bin = 7u;
-    // 7 lane buckets across [-9m, +9m] (~2.57m each): cleanly separates center ramps from flat side lanes
     int lb = (int)floorf((lane + 9.0f) * (7.0f / 18.0f));
     if (lb < 0) lb = 0;
     if (lb > 6) lb = 6;
@@ -750,13 +1152,19 @@ static GroundSample* ground_sample_for(const void* seg, float t, float lane, con
         auto& s = g_ground[(h + i) & (GROUND_CAP - 1)];
         if (s.seg == seg && s.key == key) return &s;
         if (s.seg) continue;
-        if (g_ground_push - g_ground_pop >= 128u) return nullptr;
-        if (!isfinite(shifted.x) || !isfinite(shifted.y) || !isfinite(shifted.z)) return nullptr;
-        s = {seg, key, shifted, 0.0f, shifted, {0.0f, 0.0f, 1.0f}, false, false};
-        g_ground_req[g_ground_push++ & 127u] = &s;
+        if (g_ground_push - g_ground_pop >= 256u) return nullptr;
+        if (!isfinite(probe_pos.x) || !isfinite(probe_pos.y) || !isfinite(probe_pos.z)) return nullptr;
+        Vec3f udir = vec3_norm(probe_dir, {0.0f, 0.0f, -1.0f});
+        Vec3f uup  = vec3_norm(probe_up,  {0.0f, 0.0f,  1.0f});
+        s = {seg, key, probe_pos, udir, uup, 0.0f, probe_pos, uup, 0u, is_radial_tube, false, false, false};
+        g_ground_req[g_ground_push++ & 255u] = &s;
         return &s;
     }
     return nullptr;
+}
+
+static inline GroundSample* ground_sample_for(const void* seg, float t, float lane, const Vec3f& shifted) {
+    return ground_sample_for_3d(seg, t, lane, shifted, {0.0f, 0.0f, -1.0f}, {0.0f, 0.0f, 1.0f}, false);
 }
 
 static inline float ground_plane_z(const GroundSample& gs, float x, float y) {
@@ -772,7 +1180,8 @@ static inline float ground_plane_z(const GroundSample& gs, float x, float y) {
 }
 
 static void service_ground_probes() {
-    unsigned quota = 6;
+    service_seg_surf_probes();
+    unsigned quota = 8;
     auto* mgr = *(char**)(g_base + 0x28e32b0);
     void* world = mgr ? *(void**)(mgr + 0x20) : nullptr;
     auto* vt = world ? *(uintptr_t**)world : nullptr;
@@ -785,47 +1194,55 @@ static void service_ground_probes() {
             if (r && __atomic_load_n((int*)(r + 0x28), __ATOMIC_ACQUIRE) < 1) ready = false;
             if (!ready && g_sim_tick - p.issued < 60u) continue;
             if (r && ready && *(void**)r) {
-                float dist = *(float*)(r + 0x24);
-                float nx   = *(float*)(r + 0x14);
-                float ny   = *(float*)(r + 0x18);
-                float nz   = *(float*)(r + 0x1c);
+                float dist   = *(float*)(r + 0x24);
+                float nx     = *(float*)(r + 0x14);
+                float ny     = *(float*)(r + 0x18);
+                float nz     = *(float*)(r + 0x1c);
+                uint32_t mat = *(uint32_t*)(r + 0x20);
                 if (p.is_cal) {
-                    if (dist >= 0.3f && dist <= 3.5f && nz > 0.90f) {
+                    if (dist >= 0.3f && dist <= 3.5f && nz > 0.90f && mat_is_ground_id(mat)) {
                         float bias = dist - 1.8f;
                         if (bias < 0.0f) bias = 0.0f;
                         if (bias > 0.75f) bias = 0.75f;
                         g_car_z_bias = bias;
                         g_z_bias_cal = true;
-                        ENG_DIAG("RailGroundCal bias=%.3fm (dist=%.3f nz=%.2f)", bias, dist, nz);
+                        ENG_DIAG("RailGroundCal bias=%.3fm (dist=%.3f nz=%.2f mat=0x%x)", bias, dist, nz, mat);
                     }
                     g_z_bias_pending = false;
                 } else if (p.sample) {
-                    if (dist >= 0.10f && dist <= 8.40f && nz > 0.45f &&
+                    auto& s = *p.sample;
+                    float max_d = s.is_radial_tube ? 13.8f : 9.9f;
+                    if (dist >= 0.08f && dist <= max_d &&
                         isfinite(nx) && isfinite(ny) && isfinite(nz)) {
-                        float nlen = sqrtf(nx * nx + ny * ny + nz * nz);
-                        if (nlen > 0.5f && nlen < 2.0f) {
-                            float inv = 1.0f / nlen;
-                            p.sample->normal = {nx * inv, ny * inv, nz * inv};
-                        } else {
-                            p.sample->normal = {0.0f, 0.0f, 1.0f};
-                        }
-                        float hx = *(float*)(r + 0x08);
-                        float hy = *(float*)(r + 0x0c);
-                        float hz = *(float*)(r + 0x10);
-                        if (!isfinite(hx) || !isfinite(hy) || !isfinite(hz) ||
-                            fabsf(hz - (p.sample->probe_pos.z + 2.0f - dist)) > 0.5f) {
-                            hx = p.sample->probe_pos.x;
-                            hy = p.sample->probe_pos.y;
-                            hz = p.sample->probe_pos.z + 2.0f - dist;
-                        }
-                        // Reject overhead arches/tunnels/bridges above the track
-                        if (hz <= p.sample->probe_pos.z + 1.85f) {
-                            p.sample->hit_pos = {hx, hy, hz};
-                            p.sample->dz      = hz - p.sample->probe_pos.z;
-                            p.sample->has_ground = true;
+                        Vec3f n = vec3_norm({nx, ny, nz}, s.probe_up);
+                        bool is_mag = mat_is_magnet(mat);
+                        bool is_gnd = mat_is_ground_id(mat) && (mat & MAT_FLAG_NOWHEELS) == 0u;
+                        bool front_face = (vec3_dot(n, s.probe_dir) < -0.25f);
+                        bool valid_surf = front_face && (is_mag || (is_gnd && n.z > 0.40f));
+                        if (valid_surf) {
+                            Vec3f hp{*(float*)(r + 0x08), *(float*)(r + 0x0c), *(float*)(r + 0x10)};
+                            Vec3f ray_from = s.is_radial_tube
+                                ? s.probe_pos
+                                : vec3_sub(s.probe_pos, vec3_scale(s.probe_dir, 2.5f));
+                            if (!isfinite(hp.x) || !isfinite(hp.y) || !isfinite(hp.z)) {
+                                hp = vec3_add(ray_from, vec3_scale(s.probe_dir, dist));
+                            }
+                            bool ok_height = true;
+                            if (!s.is_radial_tube) {
+                                float signed_h = vec3_dot(vec3_sub(hp, s.probe_pos), s.probe_up);
+                                if (signed_h > (is_mag ? 2.4f : 1.85f)) ok_height = false;
+                            }
+                            if (ok_height) {
+                                s.hit_pos     = hp;
+                                s.normal      = n;
+                                s.material    = mat;
+                                s.dz          = hp.z - s.probe_pos.z;
+                                s.is_magnetic = is_mag || (n.z < 0.72f);
+                                s.has_ground  = true;
+                            }
                         }
                     }
-                    p.sample->done = true;
+                    s.done = true;
                 }
             } else {
                 if (p.is_cal) g_z_bias_pending = false;
@@ -851,12 +1268,16 @@ static void service_ground_probes() {
             }
         }
         if (g_ground_pop == g_ground_push) continue;
-        auto& s = *g_ground_req[g_ground_pop++ & 127u];
+        auto& s = *g_ground_req[g_ground_pop++ & 255u];
         --quota;
         p.sample = &s;
         p.issued = g_sim_tick;
-        Vec3f from{s.probe_pos.x, s.probe_pos.y, s.probe_pos.z + 2.0f};
-        Vec3f to{s.probe_pos.x, s.probe_pos.y, s.probe_pos.z - 6.5f};
+        Vec3f from = s.is_radial_tube
+            ? s.probe_pos
+            : vec3_sub(s.probe_pos, vec3_scale(s.probe_dir, 2.5f));
+        Vec3f to = s.is_radial_tube
+            ? vec3_add(s.probe_pos, vec3_scale(s.probe_dir, 14.0f))
+            : vec3_add(s.probe_pos, vec3_scale(s.probe_dir, 7.5f));
         a8hud::SharedPtr empty{};
         a8eng_cast_width(vt[0xc0 / 8], &p.ray, world, &from, &to, &empty);
     }
@@ -1788,6 +2209,7 @@ static void report_load() {
 
 static void reset_race_state(bool restart = false) {
     if (!restart) a8hud::reset_widgets();
+    a8cheat::reset(restart);
     g_load = {};
     g_load.setup_state = -1;
     memset(g_lstate, 0, sizeof(g_lstate));
@@ -2838,9 +3260,12 @@ static void schedule_active_bubble(void* gameMode, uint32_t dt) {
 
         const Vec3f* p = entity_get_pos(a.racer);
         if (!valid_pos(p)) continue;
-        float dx = p->x - fpos->x;
-        float dy = p->y - fpos->y;
-        float dz = p->z - fpos->z;
+        Vec3f sref = *fpos;
+        a8fc::Vec3 fc_sv{};
+        if (a8fc::get_freecam_pos(&fc_sv)) sref = { fc_sv.x, fc_sv.y, fc_sv.z };
+        float dx = p->x - sref.x;
+        float dy = p->y - sref.y;
+        float dz = p->z - sref.z;
         float d2 = dx * dx + dy * dy + dz * dz;
         a.dist2 = d2;
 
@@ -2950,6 +3375,7 @@ static void hook_GameModeUpdate(void* gameMode, uint32_t dt) {
     if (gameMode && !g_in_restart) {
         void* player = *(void**)((char*)gameMode + 0x118);
         if (player) g_player_racer = player;
+        a8cheat::on_tick(g_player_racer, dt);
     }
     if (is_large_race() && gameMode) {
         if (g_load.exit && !g_load.first_update) {
@@ -3080,7 +3506,10 @@ static void hook_glShaderSource(uint32_t shader, int32_t count, const char* cons
     }
     static constexpr const char kMarker[] = "fragmentScreenPos";
     static constexpr const char kTarget[] = "if (r > 0.75)";
-    static constexpr const char kRepl[]   = "if (r > 0.75 && abs(fragmentScreenPos.z) < 0.45)";
+    // Only bypass radial edge fade for the orthographic Overview minimap camera (clip.w == 1.0
+    // and 0.45 < |clip.z| < 0.99). Never bypass for the main 3D perspective camera (clip.w != 1.0),
+    // which otherwise would make stray 3D-scene hud_map* meshes (e.g. London hud_map027) opaque!
+    static constexpr const char kRepl[]   = "if (r > 0.75 && !(abs(fragmentScreenPos.w - 1.0) < 0.01 && abs(fragmentScreenPos.z) > 0.45 && abs(fragmentScreenPos.z) < 0.99))";
     static constexpr size_t kMarkerLen = sizeof(kMarker) - 1u;
     static constexpr size_t kTargetLen = sizeof(kTarget) - 1u;
     static constexpr size_t kReplLen   = sizeof(kRepl) - 1u;
@@ -3136,48 +3565,243 @@ static void hook_glShaderSource(uint32_t shader, int32_t count, const char* cons
     free(patched);
 }
 
-static bool compute_track_bounds() {
-    if (g_track_bounds.valid) return true;
-    char* mgr = *(char**)(g_base + OFF_GLOBAL_TRACKPOS_MGR);
-    if (!mgr) return false;
-    char* track = *(char**)(mgr + 0x08);
-    if (!track) return false;
-    char* beg = *(char**)(track + 0x00);
-    char* end = *(char**)(track + 0x08);
-    if (!beg || end <= beg) return false;
-    size_t bytes = (size_t)(end - beg);
-    if ((bytes % 0x88u) != 0u) return false;
-    size_t n = bytes / 0x88u;
-    if (n < 2u || n > 65536u) return false;
-
-    float minX = 1e30f, maxX = -1e30f, minY = 1e30f, maxY = -1e30f, minZ = 0.0f, maxZ = 0.0f;
-    bool any = false;
-    for (size_t i = 0; i < n; ++i) {
-        const auto* p0 = (const Vec3f*)(beg + i * 0x88u + 0x00);
-        const auto* p1 = (const Vec3f*)(beg + i * 0x88u + 0x0c);
-        const Vec3f* pts[2] = {p0, p1};
-        for (int k = 0; k < 2; ++k) {
-            const Vec3f* p = pts[k];
-            if (!isfinite(p->x) || !isfinite(p->y) || !isfinite(p->z)) continue;
-            if (fabsf(p->x) > 50000.f || fabsf(p->y) > 50000.f) continue;
-            if (p->x < minX) minX = p->x;
-            if (p->x > maxX) maxX = p->x;
-            if (p->y < minY) minY = p->y;
-            if (p->y > maxY) maxY = p->y;
-            if (p->z < minZ) minZ = p->z;
-            if (p->z > maxZ) maxZ = p->z;
-            any = true;
+static bool compute_track_bounds(void* minimap) {
+    if (!g_track_bounds.valid) {
+        char* mgr = *(char**)(g_base + OFF_GLOBAL_TRACKPOS_MGR);
+        char* track = mgr ? *(char**)(mgr + 0x08) : nullptr;
+        char* beg = track ? *(char**)(track + 0x00) : nullptr;
+        char* end = track ? *(char**)(track + 0x08) : nullptr;
+        if (beg && end > beg) {
+            size_t bytes = (size_t)(end - beg);
+            if ((bytes % 0x88u) == 0u) {
+                size_t n = bytes / 0x88u;
+                if (n >= 2u && n <= 65536u) {
+                    float minX = 1e30f, maxX = -1e30f, minY = 1e30f, maxY = -1e30f, minZ = 1e30f, maxZ = -1e30f;
+                    bool any = false;
+                    for (size_t i = 0; i < n; ++i) {
+                        const auto* p0 = (const Vec3f*)(beg + i * 0x88u + 0x00);
+                        const auto* p1 = (const Vec3f*)(beg + i * 0x88u + 0x0c);
+                        const Vec3f* pts[2] = {p0, p1};
+                        for (int k = 0; k < 2; ++k) {
+                            const Vec3f* p = pts[k];
+                            if (!isfinite(p->x) || !isfinite(p->y) || !isfinite(p->z)) continue;
+                            if (fabsf(p->x) > 50000.f || fabsf(p->y) > 50000.f) continue;
+                            if (p->x < minX) minX = p->x;
+                            if (p->x > maxX) maxX = p->x;
+                            if (p->y < minY) minY = p->y;
+                            if (p->y > maxY) maxY = p->y;
+                            if (p->z < minZ) minZ = p->z;
+                            if (p->z > maxZ) maxZ = p->z;
+                            any = true;
+                        }
+                    }
+                    if (any && ((maxX - minX) >= 10.0f || (maxY - minY) >= 10.0f)) {
+                        g_track_bounds.valid = true;
+                        g_track_bounds.minX  = minX;
+                        g_track_bounds.maxX  = maxX;
+                        g_track_bounds.minY  = minY;
+                        g_track_bounds.maxY  = maxY;
+                        g_track_bounds.minZ  = minZ;
+                        g_track_bounds.maxZ  = maxZ;
+                    }
+                }
+            }
         }
     }
-    if (!any || ((maxX - minX) < 10.0f && (maxY - minY) < 10.0f)) return false;
-    g_track_bounds.valid = true;
-    g_track_bounds.minX  = minX;
-    g_track_bounds.maxX  = maxX;
-    g_track_bounds.minY  = minY;
-    g_track_bounds.maxY  = maxY;
-    g_track_bounds.minZ  = minZ;
-    g_track_bounds.maxZ  = maxZ;
-    return true;
+
+    // Union ALL RacePoint entities in World (covering every track variant drawn on the shared
+    // location `hud_map_*.tga`, e.g. Great Wall's eastern Chn_RaceTrack_02 loop out to X=+1223
+    // even while racing Chn_RaceTrack_01 whose TrackPosMgr stops at X=+1072!).
+    // Note: Do NOT read `hud_map->mdl + 0x24` — that is the untransformed local `hud_map.pig`
+    // AABB [-512..+512], which neither captures Great Wall's east loop nor matches world coords!
+    if (!g_track_bounds.has_all_rp && g_base) {
+        void* world = *(void**)(g_base + OFF_GLOBAL_WORLD_MGR);
+        if (world) {
+            auto fn_cnt = (uint32_t(*)(void*))(g_base + OFF_WORLD_GET_ENT_COUNT);
+            auto fn_get = (void*(*)(void*, uint32_t))(g_base + OFF_WORLD_GET_ENT);
+            uint32_t cnt = fn_cnt(world);
+            if (cnt > 200000u) cnt = 200000u;
+            const uintptr_t rp_vt = (uintptr_t)(g_base + OFF_VT_RACEPOINT);
+            uint32_t rp_found = 0;
+            for (uint32_t i = 0; i < cnt; ++i) {
+                void* ent = fn_get(world, i);
+                if (!ent || *(uintptr_t*)ent != rp_vt) continue;
+                const auto* p = (const Vec3f*)((const char*)ent + 0x48);
+                if (!isfinite(p->x) || !isfinite(p->y) || !isfinite(p->z)) continue;
+                if (fabsf(p->x) > 50000.f || fabsf(p->y) > 50000.f) continue;
+                if (!g_track_bounds.valid) {
+                    g_track_bounds.minX = g_track_bounds.maxX = p->x;
+                    g_track_bounds.minY = g_track_bounds.maxY = p->y;
+                    g_track_bounds.minZ = g_track_bounds.maxZ = p->z;
+                    g_track_bounds.valid = true;
+                } else {
+                    if (p->x < g_track_bounds.minX) g_track_bounds.minX = p->x;
+                    if (p->x > g_track_bounds.maxX) g_track_bounds.maxX = p->x;
+                    if (p->y < g_track_bounds.minY) g_track_bounds.minY = p->y;
+                    if (p->y > g_track_bounds.maxY) g_track_bounds.maxY = p->y;
+                    if (p->z < g_track_bounds.minZ) g_track_bounds.minZ = p->z;
+                    if (p->z > g_track_bounds.maxZ) g_track_bounds.maxZ = p->z;
+                }
+                ++rp_found;
+            }
+            if (rp_found >= 2u) {
+                g_track_bounds.has_all_rp = true;
+                g_track_bounds.logged = false;
+            }
+        }
+    }
+
+    // Transform `hud_map` Deco's local mesh AABB (hud_map.pig: [-512..+512]^2) into true world
+    // coordinates using its runtime world pos (+0x48), quat (+0x54), and scale (+0x64).
+    // Because A8++ filters out inactive RaceTrack variants (e.g. Chn_RaceTrack_02 when racing
+    // Chn_RaceTrack_01) while `hud_map_*.tga` draws ALL variants of the location, unioning the
+    // dominant axis (and any axis spanning >65% of the quad) with the true world `hud_map` quad
+    // guarantees ZERO clipping of alternate-layout loops (e.g. Great Wall's easternmost loop)
+    // without wasting vertical/horizontal space on empty texture padding!
+    if (!g_track_bounds.has_hm_world && minimap) {
+        void* hud_map = *(void**)((char*)minimap + 0x3c8);
+        if (hud_map) {
+            const Vec3f  pos = *(const Vec3f*) ((const char*)hud_map + 0x48);
+            const Quat4f rot = *(const Quat4f*)((const char*)hud_map + 0x54);
+            const Vec3f  scl = *(const Vec3f*) ((const char*)hud_map + 0x64);
+            float qlen = sqrtf(rot.x * rot.x + rot.y * rot.y + rot.z * rot.z + rot.w * rot.w);
+            bool tf_ok = isfinite(pos.x) && isfinite(pos.y) && isfinite(pos.z) &&
+                         fabsf(pos.x) < 50000.f && fabsf(pos.y) < 50000.f &&
+                         isfinite(scl.x) && isfinite(scl.y) &&
+                         fabsf(scl.x) > 0.05f && fabsf(scl.x) < 50.f &&
+                         fabsf(scl.y) > 0.05f && fabsf(scl.y) < 50.f &&
+                         isfinite(qlen) && qlen > 0.1f;
+            if (tf_ok) {
+                float lx0 = -512.0f, lx1 = 512.0f, ly0 = -512.0f, ly1 = 512.0f;
+                void* mdl = *(void**)((char*)hud_map + 0xc0);
+                if (mdl) {
+                    const float* ab = (const float*)((char*)mdl + 0x24);
+                    if (isfinite(ab[0]) && isfinite(ab[3]) && isfinite(ab[1]) && isfinite(ab[4]) &&
+                        (ab[3] - ab[0]) > 20.0f && (ab[3] - ab[0]) < 20000.0f &&
+                        (ab[4] - ab[1]) > 20.0f && (ab[4] - ab[1]) < 20000.0f) {
+                        lx0 = ab[0]; lx1 = ab[3]; ly0 = ab[1]; ly1 = ab[4];
+                    }
+                }
+                float invq = 1.0f / qlen;
+                float qx = rot.x * invq, qy = rot.y * invq, qz = rot.z * invq, qw = rot.w * invq;
+                float wMinX = 1e30f, wMaxX = -1e30f, wMinY = 1e30f, wMaxY = -1e30f;
+                const float lxs[2] = { lx0, lx1 };
+                const float lys[2] = { ly0, ly1 };
+                for (int ix = 0; ix < 2; ++ix) {
+                    for (int iy = 0; iy < 2; ++iy) {
+                        float sx = lxs[ix] * scl.x;
+                        float sy = lys[iy] * scl.y;
+                        float tx = 2.0f * (-qz * sy);
+                        float ty = 2.0f * ( qz * sx);
+                        float tz = 2.0f * (qx * sy - qy * sx);
+                        float wx = pos.x + sx + qw * tx + (qy * tz - qz * ty);
+                        float wy = pos.y + sy + qw * ty + (qz * tx - qx * tz);
+                        if (wx < wMinX) wMinX = wx;
+                        if (wx > wMaxX) wMaxX = wx;
+                        if (wy < wMinY) wMinY = wy;
+                        if (wy > wMaxY) wMaxY = wy;
+                    }
+                }
+                if ((wMaxX - wMinX) > 50.0f && (wMaxY - wMinY) > 50.0f) {
+                    g_track_bounds.hmMinX = wMinX; g_track_bounds.hmMaxX = wMaxX;
+                    g_track_bounds.hmMinY = wMinY; g_track_bounds.hmMaxY = wMaxY;
+                    if (!g_track_bounds.valid) {
+                        g_track_bounds.minX = wMinX; g_track_bounds.maxX = wMaxX;
+                        g_track_bounds.minY = wMinY; g_track_bounds.maxY = wMaxY;
+                        g_track_bounds.minZ = pos.z; g_track_bounds.maxZ = pos.z;
+                        g_track_bounds.valid = true;
+                    } else {
+                        float tSpanX  = g_track_bounds.maxX - g_track_bounds.minX;
+                        float tSpanY  = g_track_bounds.maxY - g_track_bounds.minY;
+                        float hmSpanX = wMaxX - wMinX;
+                        float hmSpanY = wMaxY - wMinY;
+                        if (tSpanX >= tSpanY || tSpanX > 0.65f * hmSpanX) {
+                            if (wMinX < g_track_bounds.minX) g_track_bounds.minX = wMinX;
+                            if (wMaxX > g_track_bounds.maxX) g_track_bounds.maxX = wMaxX;
+                        }
+                        if (tSpanY >= tSpanX || tSpanY > 0.65f * hmSpanY) {
+                            if (wMinY < g_track_bounds.minY) g_track_bounds.minY = wMinY;
+                            if (wMaxY > g_track_bounds.maxY) g_track_bounds.maxY = wMaxY;
+                        }
+                    }
+                    g_track_bounds.has_hm_world = true;
+                    g_track_bounds.logged = false;
+                }
+            }
+        }
+    }
+    return g_track_bounds.valid;
+}
+
+static inline bool is_hud_map_deco(void* ent) {
+    if (!ent || !g_base || !*(void***)ent) return false;
+    void* jname = *(void**)((char*)ent + 0x08);
+    if (!jname) return false;
+    uint32_t len = *(const uint32_t*)jname;
+    if (len < 7u || len > 64u) return false;
+    const char* s = *(const char**)((char*)jname + 0x10);
+    if (!s) return false;
+    static constexpr char kPfx[7] = {'h','u','d','_','m','a','p'};
+    for (int k = 0; k < 7; ++k) {
+        char c = s[k];
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        if (c != kPfx[k]) return false;
+    }
+    if (*(uintptr_t*)ent == (uintptr_t)(g_base + OFF_VT_DECO)) return true;
+    auto fn_cast = (void*(*)(void*, void*))(*(void***)ent)[0x08 / 8];
+    return fn_cast && fn_cast(ent, (void*)(g_base + OFF_RTTI_DECO)) != nullptr;
+}
+
+// Hide ALL `hud_map*` Deco entities from the main 3D scene (e.g. London's stray duplicate
+// `hud_map027` underground at z=-100 and Rio's `hud_map019..021`, which vanilla `GameLevel`
+// 0x9ec28c and `Minimap::Init` 0xa3edc8 missed because they only matched exact 7-char "hud_map").
+// Minimap::Render draws `minimap+0x3c8` directly via Model::vt[0x30/0x38/0x40], unaffected!
+static void suppress_stray_hud_map_entities() {
+    if (g_track_bounds.hud_map_cleaned || !g_base) return;
+    void* world = *(void**)(g_base + OFF_GLOBAL_WORLD_MGR);
+    if (!world) return;
+    auto fn_cnt = (uint32_t(*)(void*))(g_base + OFF_WORLD_GET_ENT_COUNT);
+    auto fn_get = (void*(*)(void*, uint32_t))(g_base + OFF_WORLD_GET_ENT);
+    uint32_t cnt = fn_cnt(world);
+    if (cnt > 200000u) cnt = 200000u;
+    uint32_t hidden = 0;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        void* ent = fn_get(world, i);
+        if (!is_hud_map_deco(ent)) continue;
+        void** vt = *(void***)ent;
+        auto fn_set58 = (void(*)(void*, uint8_t))vt[0x58 / 8];
+        auto fn_set60 = (void(*)(void*, uint8_t))vt[0x60 / 8];
+        if (fn_set58) fn_set58(ent, 0);
+        if (fn_set60) fn_set60(ent, 0);
+        void* vis_ctrl = *(void**)((char*)ent + 0x80);
+        if (vis_ctrl) {
+            // Mark scripted visibility override so neither VisibilityZone nor FreeCam re-enables it
+            *((uint8_t*)vis_ctrl + 0x04) = 1;
+        }
+        ++hidden;
+    }
+    // Also lock out any `hud_map*` Deco in GameLevel's frustum visibility list (level+0x210)
+    void* level = *(void**)(g_base + OFF_GLOBAL_GAMELEVEL);
+    if (level) {
+        char* beg = *(char**)((char*)level + 0x210);
+        char* end = *(char**)((char*)level + 0x218);
+        if (beg && end > beg) {
+            uintptr_t bytes = (uintptr_t)(end - beg);
+            if ((bytes % 0x18u) == 0u && bytes <= 200000u * 0x18u) {
+                for (char* it = beg; it < end; it += 0x18) {
+                    void* ent = *(void**)(it + 0x08);
+                    if (is_hud_map_deco(ent)) {
+                        *(uint32_t*)(it + 0x00) = 3u;
+                        *(int32_t*)(it + 0x10)  = 0x3fffffff;
+                    }
+                }
+            }
+        }
+    }
+    g_track_bounds.hud_map_cleaned = true;
+    if (hidden > 0u) {
+        ENG_DIAG("MinimapScene: suppressed %u hud_map* Deco entities from main 3D scene", hidden);
+    }
 }
 
 static inline float compute_minimap_icon_scale(bool is_player, const EngineConfig& ec) {
@@ -3257,6 +3881,7 @@ static FnMinimapUpdateCam orig_MinimapUpdateCam = nullptr;
 
 static void hook_MinimapUpdateCam(void* minimap) {
     if (!minimap || !orig_MinimapUpdateCam) return;
+    suppress_stray_hud_map_entities();
     const EngineConfig ec = ecfg_snapshot();
     apply_minimap_viewport_size(minimap, ec.minimap_size_pct);
 
@@ -3274,7 +3899,7 @@ static void hook_MinimapUpdateCam(void* minimap) {
         return;
     }
 
-    if (!compute_track_bounds()) {
+    if (!compute_track_bounds(minimap)) {
         g_minimap_zoom = 1.0f;
         orig_MinimapUpdateCam(minimap);
         return;
@@ -3288,10 +3913,12 @@ static void hook_MinimapUpdateCam(void* minimap) {
     const float cx    = 0.5f * (g_track_bounds.minX + g_track_bounds.maxX);
     const float cy    = 0.5f * (g_track_bounds.minY + g_track_bounds.maxY);
     const float midZ  = 0.5f * (g_track_bounds.minZ + g_track_bounds.maxZ);
-    // near=-10000, far=+10000, cam.z = midZ + 7000 => z_ndc ~ +0.70 (never clipped, >0.45 disables edge fade)
-    const float cz    = midZ + 7000.0f;
+    // near=-10000, far=+10000, cam.z = max(midZ, 0) + 7000 => z_ndc > +0.55 for both track & z=0 icons
+    const float cz    = fmaxf(midZ, 0.0f) + 7000.0f;
 
-    float needHalfH = fmaxf(spanY * 0.5f, (spanX * 0.5f) / aspect) * 1.08f;
+    float padHalfX  = fmaxf(spanX * 0.5f * 1.08f, spanX * 0.5f + 50.0f);
+    float padHalfY  = fmaxf(spanY * 0.5f * 1.12f, spanY * 0.5f + 50.0f);
+    float needHalfH = fmaxf(padHalfY, padHalfX / aspect);
     if (needHalfH < 300.0f) needHalfH = 300.0f;
 
     Vec3f lookDown{ 0.0f, 0.0f, -1.0f };
@@ -3318,10 +3945,12 @@ static void hook_MinimapUpdateCam(void* minimap) {
 
     if (!g_track_bounds.logged) {
         g_track_bounds.logged = true;
-        ENG_DIAG("MinimapOverview bounds=[%.0f..%.0f, %.0f..%.0f, z=%.0f..%.0f] aspect=%.2f halfH=%.1f zoom=%.2fx",
+        ENG_DIAG("MinimapOverview bounds=[%.0f..%.0f, %.0f..%.0f, z=%.0f..%.0f] hm=[%.0f..%.0f, %.0f..%.0f] aspect=%.2f halfH=%.1f zoom=%.2fx",
                  g_track_bounds.minX, g_track_bounds.maxX,
                  g_track_bounds.minY, g_track_bounds.maxY,
                  g_track_bounds.minZ, g_track_bounds.maxZ,
+                 g_track_bounds.hmMinX, g_track_bounds.hmMaxX,
+                 g_track_bounds.hmMinY, g_track_bounds.hmMaxY,
                  aspect, needHalfH, g_minimap_zoom);
     }
 }
@@ -3684,27 +4313,35 @@ static void select_visible_cohort_for_frame(void* level) {
     Vec3f cam_fwd{0.f, 0.f, 0.f};
     Vec3f cam_side{0.f, 0.f, 0.f};
     bool has_cam_basis = false;
-    void** rend_pp = *(void***)(g_base + OFF_GLOBAL_RENDERER_PP);
-    void* rend = rend_pp ? *rend_pp : nullptr;
-    if (rend) {
-        void** rvt = *(void***)rend;
-        void* cam = rvt ? ((void*(*)(void*))rvt[0x88 / 8])(rend) : nullptr;
-        if (cam) {
-            frustum = (const char*)cam + 0x19c;
-            const auto* cp = (const Vec3f*)((const char*)cam + 0x20);
-            const auto* cf = (const Vec3f*)((const char*)cam + 0x40);
-            const auto* cs = (const Vec3f*)((const char*)cam + 0x58);
-            if (valid_pos(cp) && valid_pos(cf) && valid_pos(cs)) {
-                float f2 = cf->x * cf->x + cf->y * cf->y + cf->z * cf->z;
-                float s2 = cs->x * cs->x + cs->y * cs->y + cs->z * cs->z;
-                if (f2 > 0.25f && s2 > 0.25f) {
-                    cam_pos = *cp;
-                    cam_fwd = *cf;
-                    cam_side = *cs;
-                    has_cam_basis = true;
-                }
+    a8fc::Vec3 fc_pos_v{};
+    const bool fc_on = a8fc::get_freecam_pos(&fc_pos_v);
+    void* cam = fc_on ? *(void**)((char*)level + 0xb0) : nullptr;
+    if (!cam) {
+        void** rend_pp = *(void***)(g_base + OFF_GLOBAL_RENDERER_PP);
+        void* rend = rend_pp ? *rend_pp : nullptr;
+        if (rend) {
+            void** rvt = *(void***)rend;
+            cam = rvt ? ((void*(*)(void*))rvt[0x88 / 8])(rend) : nullptr;
+        }
+    }
+    if (cam) {
+        frustum = (const char*)cam + 0x19c;
+        const auto* cp = (const Vec3f*)((const char*)cam + 0x20);
+        const auto* cf = (const Vec3f*)((const char*)cam + 0x40);
+        const auto* cs = (const Vec3f*)((const char*)cam + 0x58);
+        if (valid_pos(cp) && valid_pos(cf) && valid_pos(cs)) {
+            float f2 = cf->x * cf->x + cf->y * cf->y + cf->z * cf->z;
+            float s2 = cs->x * cs->x + cs->y * cs->y + cs->z * cs->z;
+            if (f2 > 0.25f && s2 > 0.25f) {
+                cam_pos = *cp;
+                cam_fwd = *cf;
+                cam_side = *cs;
+                has_cam_basis = true;
             }
         }
+    }
+    if (fc_on) {
+        cam_pos = { fc_pos_v.x, fc_pos_v.y, fc_pos_v.z };
     }
     auto fn_cull_sphere = (int(*)(const void*, const Vec3f*, float))(g_base + OFF_FRUSTUM_CULL_SPHERE);
 
@@ -3749,35 +4386,65 @@ static void select_visible_cohort_for_frame(void* level) {
 
         const Vec3f* p = entity_get_pos(a.racer);
         if (!valid_pos(p)) continue;
-        float dx = p->x - fpos->x;
-        float dy = p->y - fpos->y;
-        float dz = p->z - fpos->z;
+        const Vec3f& dref = fc_on ? cam_pos : *fpos;
+        float dx = p->x - dref.x;
+        float dy = p->y - dref.y;
+        float dz = p->z - dref.z;
         float d2 = dx * dx + dy * dy + dz * dz;
         a.dist2 = d2;
 
-        if (d2 > HORIZON_R2) {
-            a.ever_visible = 0;
-            a.fade_alpha   = 1.0f;
-            a.fade_nocoll  = 0;
-            continue;
-        }
-
         bool in_f = (!frustum || fn_cull_sphere(frustum, p, 4.5f) != 1);
         a.in_frustum = in_f ? 1 : 0;
-
         bool phys = racer_is_physical(a.racer);
-        // No-Collision Vehicle Fade: applies to BOTH non-physical Rail AI and Invincible Physical AI
-        const float fade_r2 = (float)ec.rail_fade_dist_m * (float)ec.rail_fade_dist_m;
-        if (!phys) {
-            if (d2 > RAIL_MAX_R2) {
+
+        if (fc_on) {
+            // Free Cam: ZERO vehicle fade & ZERO vehicle culling; all distances/LODs
+            // strictly based on the camera position!
+            a.fade_alpha  = 1.0f;
+            a.fade_nocoll = 0;
+            if (d2 < 120.f * 120.f) {
+                close_cands[close_cnt++] = {(uint32_t)(d2 * 64.f), i};
+                continue;
+            }
+        } else {
+            if (d2 > HORIZON_R2) {
                 a.ever_visible = 0;
                 a.fade_alpha   = 1.0f;
                 a.fade_nocoll  = 0;
                 continue;
             }
-            if (ec.rail_fade_enabled) {
-                float target = compute_nocoll_fade_target(d2, ec);
-                a.fade_alpha = step_nocoll_fade(prev_alpha, a.fade_nocoll, true, target,
+
+            // No-Collision Vehicle Fade: applies to BOTH non-physical Rail AI and Invincible Physical AI
+            const float fade_r2 = (float)ec.rail_fade_dist_m * (float)ec.rail_fade_dist_m;
+            if (!phys) {
+                if (d2 > RAIL_MAX_R2) {
+                    a.ever_visible = 0;
+                    a.fade_alpha   = 1.0f;
+                    a.fade_nocoll  = 0;
+                    continue;
+                }
+                if (ec.rail_fade_enabled) {
+                    float target = compute_nocoll_fade_target(d2, ec);
+                    a.fade_alpha = step_nocoll_fade(prev_alpha, a.fade_nocoll, true, target,
+                                                    g_fade_dt_sec, a.ever_visible != 0);
+                    if (a.fade_alpha < 0.015f) {
+                        a.fade_alpha   = 0.0f;
+                        a.ever_visible = 0;
+                        continue;
+                    }
+                } else {
+                    a.fade_alpha  = 1.0f;
+                    a.fade_nocoll = 0;
+                    if (ec.rail_min_vis_m > 0) {
+                        float hyst_m  = (ec.rail_min_vis_m > 10) ? (float)(ec.rail_min_vis_m - 10) : 0.0f;
+                        float floor_m = a.ever_visible ? hyst_m : (float)ec.rail_min_vis_m;
+                        if (d2 < floor_m * floor_m) continue;
+                    }
+                }
+            } else if (ec.rail_fade_enabled) {
+                bool invuln = (d2 <= fade_r2) && racer_is_invulnerable(a.racer);
+                float target = invuln ? compute_nocoll_fade_target(d2, ec) : 1.0f;
+                a.fade_alpha = step_nocoll_fade(prev_alpha, a.fade_nocoll, invuln, target,
                                                 g_fade_dt_sec, a.ever_visible != 0);
                 if (a.fade_alpha < 0.015f) {
                     a.fade_alpha   = 0.0f;
@@ -3787,33 +4454,14 @@ static void select_visible_cohort_for_frame(void* level) {
             } else {
                 a.fade_alpha  = 1.0f;
                 a.fade_nocoll = 0;
-                if (ec.rail_min_vis_m > 0) {
-                    float hyst_m  = (ec.rail_min_vis_m > 10) ? (float)(ec.rail_min_vis_m - 10) : 0.0f;
-                    float floor_m = a.ever_visible ? hyst_m : (float)ec.rail_min_vis_m;
-                    if (d2 < floor_m * floor_m) continue;
-                }
             }
-        } else if (ec.rail_fade_enabled) {
-            bool invuln = (d2 <= fade_r2) && racer_is_invulnerable(a.racer);
-            float target = invuln ? compute_nocoll_fade_target(d2, ec) : 1.0f;
-            a.fade_alpha = step_nocoll_fade(prev_alpha, a.fade_nocoll, invuln, target,
-                                            g_fade_dt_sec, a.ever_visible != 0);
-            if (a.fade_alpha < 0.015f) {
-                a.fade_alpha   = 0.0f;
-                a.ever_visible = 0;
+
+            bool close = phys && d2 < 45.f * 45.f;
+            if (!in_f && !close) continue;
+            if (close) {
+                close_cands[close_cnt++] = {(uint32_t)(d2 * 64.f), i};
                 continue;
             }
-        } else {
-            a.fade_alpha  = 1.0f;
-            a.fade_nocoll = 0;
-        }
-
-        bool close = phys && d2 < 45.f * 45.f;
-        if (!in_f && !close) continue;
-
-        if (close) {
-            close_cands[close_cnt++] = {(uint32_t)(d2 * 64.f), i};
-            continue;
         }
 
         int b = d2 < 80.f * 80.f ? 0 : d2 < 240.f * 240.f ? 1 :
@@ -3852,7 +4500,7 @@ static void select_visible_cohort_for_frame(void* level) {
 
     // 1) Always guarantee solid Bullet cars right around the player (<45m, capped at 112)
     if (close_cnt > 1) qsort(close_cands, close_cnt, sizeof(Candidate), cmp_cand);
-    int close_cap = max_vis < ec.max_phys_cars ? max_vis : ec.max_phys_cars;
+    int close_cap = fc_on ? max_vis : (max_vis < ec.max_phys_cars ? max_vis : ec.max_phys_cars);
     for (int k = 0; k < close_cnt && selected < close_cap; ++k) {
         auto& a = g_ai[close_cands[k].idx];
         a.refresh_transform |= !a.ever_visible;
@@ -4122,6 +4770,14 @@ static void log_render_frame(uint64_t now) {
             }
             ENG_DIAG("%s", fbuf);
         }
+        if (g_mag_segs_found > 0u) {
+            static uint32_t s_last_mag_logged = 0u;
+            if (g_mag_segs_found != s_last_mag_logged) {
+                s_last_mag_logged = g_mag_segs_found;
+                ENG_DIAG("RailMagStats: magSegs=%u tubes=%u vertical=%u inverted=%u",
+                         g_mag_segs_found, g_mag_tubes_found, g_mag_vert_found, g_mag_inv_found);
+            }
+        }
         g_reparked = g_max_sim_dt = g_infections = g_rail_overloads = g_native_overloads = 0;
         g_inf_vis_swaps = g_inf_vis_defers = 0;
         g_elim_phys_blocked = g_elim_ghost_cleaned = 0;
@@ -4207,10 +4863,12 @@ static FnRendererFlush   orig_RendererFlush   = nullptr;
 static void hook_SceneRenderPass(void* scene, uint32_t passId) {
     int32_t prev_pass = g_cur_render_pass;
     g_cur_render_pass = (int32_t)passId;
+    a8fc::set_render_pass((int32_t)passId);
     uint64_t t0 = g_render_level ? mono_us() : 0;
     if (orig_SceneRenderPass) orig_SceneRenderPass(scene, passId);
     if (t0) g_prof_rpass_us += mono_us() - t0;
     g_cur_render_pass = prev_pass;
+    a8fc::set_render_pass(prev_pass);
 }
 
 using FnModelRender = void(*)(void* model);
@@ -4525,6 +5183,10 @@ static void hook_GameLevelUpdate(void* level, uint32_t dt_us) {
         // GarageScene::Update calls GameLevel::Update (to tick screen fade-in 0x1D0)
         // without calling GameLevel::Render — NEVER throttle it! Also clean up any
         // leftover post-race state if we returned to the menu without Shutdown firing.
+        a8fc::set_in_race_scene(false);
+        if (a8fc::is_freecam_enabled() || a8fc::is_time_frozen()) {
+            a8fc::on_race_exit_or_restart(true);
+        }
         if (!g_in_restart && (g_spawned_ai_total > 0 || g_ai_count > 0)) {
             clear_detached_rail_flags();
             reset_race_state();
@@ -4532,8 +5194,23 @@ static void hook_GameLevelUpdate(void* level, uint32_t dt_us) {
         orig_GameLevelUpdate(level, dt_us);
         return;
     }
+    if (level && level == *(void**)(g_base + OFF_GLOBAL_GAMELEVEL) && !g_in_restart) {
+        a8fc::set_in_race_scene(true);
+        void* focus_r = get_focused_racer();
+        a8fc::apply_live_race_modes(level, focus_r ? focus_r : g_player_racer);
+        if (a8fc::is_time_frozen()) {
+            a8fc::drain_bullet_async_if_needed();
+            g_was_paused = true;
+            g_upd_since_render = 0;
+            return;
+        }
+    }
     if (!level || !is_large_race() || g_in_restart || level != *(void**)(g_base + OFF_GLOBAL_GAMELEVEL)) {
         orig_GameLevelUpdate(level, dt_us);
+        if (level && !g_in_restart && level == *(void**)(g_base + OFF_GLOBAL_GAMELEVEL)) {
+            void* focus_r = get_focused_racer();
+            a8fc::apply_cinema_camera_post_update(level, focus_r ? focus_r : g_player_racer);
+        }
         return;
     }
     auto* gfx = *(uint8_t**)(g_base + OFF_GLOBAL_GFX_SETTINGS);
@@ -4568,6 +5245,10 @@ static void hook_GameLevelUpdate(void* level, uint32_t dt_us) {
     ++g_upd_ticks;
     uint64_t t0 = mono_us();
     orig_GameLevelUpdate(level, dt_us);
+    {
+        void* focus_r = get_focused_racer();
+        a8fc::apply_cinema_camera_post_update(level, focus_r ? focus_r : g_player_racer);
+    }
     uint64_t dt_wall = mono_us() - t0;
     g_upd_frame_us += dt_wall;
     g_prof_upd_us  += dt_wall;
@@ -4581,6 +5262,8 @@ static void hook_GameLevelRestart(void* level, void* arg) {
     uint64_t t0 = mono_us();
     g_in_restart = true;
     if (!nested) {
+        a8fc::on_race_exit_or_restart(true);
+        a8cheat::reset(true);
         reset_traffic_state();
     }
     orig_GameLevelRestart(level, arg);
@@ -4630,13 +5313,19 @@ static void prepare_frame_fade_state() {
     g_fade_last_ms = now_ms;
     void* focused = get_focused_racer();
     void* ref = focused ? focused : g_player_racer;
-    const Vec3f* rpos = entity_get_pos(ref);
     g_fade_ref_racer = ref;
-    if (valid_pos(rpos)) {
-        g_fade_ref_pos   = *rpos;
+    a8fc::Vec3 fc_pos{};
+    if (a8fc::get_freecam_pos(&fc_pos)) {
+        g_fade_ref_pos   = { fc_pos.x, fc_pos.y, fc_pos.z };
         g_fade_ref_valid = true;
     } else {
-        g_fade_ref_valid = false;
+        const Vec3f* rpos = entity_get_pos(ref);
+        if (valid_pos(rpos)) {
+            g_fade_ref_pos   = *rpos;
+            g_fade_ref_valid = true;
+        } else {
+            g_fade_ref_valid = false;
+        }
     }
 }
 
@@ -4647,6 +5336,10 @@ static void hook_GameLevelRender(void* level) {
     auto* scene = (uint8_t*)level;
     if (!is_large_race()) {
         if (!gfx[0x251] && !scene[0xd8]) {
+            void* focus_r = get_focused_racer();
+            const Vec3f* rpos = entity_get_pos(focus_r ? focus_r : g_player_racer);
+            a8fc::Vec3 fc_fb = valid_pos(rpos) ? a8fc::Vec3{rpos->x, rpos->y, rpos->z} : a8fc::Vec3{0.f, 0.f, 5.f};
+            a8fc::ScopedFreeCam fc_guard(level, &fc_fb, valid_pos(rpos));
             prepare_frame_fade_state();
             g_in_gamelevel_render = true;
             orig_GameLevelRender(level);
@@ -4664,6 +5357,10 @@ static void hook_GameLevelRender(void* level) {
     auto* track = *(uint8_t**)(g_base + 0x028e32b8);
     // On heavy water/ice tracks (Iceland, Venice), also skip Refraction (gfx+0x327) and
     // Shadow Map (gfx+0x285) passes under sustained GPU/frame pressure, recovering automatically.
+    const EngineConfig ec_pass = ecfg_snapshot();
+    g_reduce_road   = !ec_pass.pass_road_refl;
+    g_reduce_para   = !ec_pass.pass_para_refract;
+    g_reduce_shadow = !ec_pass.pass_shadow_map;
     uint8_t sv_refract = gfx[0x327];
     uint8_t sv_shadow  = gfx[0x285];
     if (g_reduce_para)   gfx[0x327] = 0;
@@ -4675,11 +5372,17 @@ static void hook_GameLevelRender(void* level) {
     g_last_gl_flags[3] = !!gfx[0x327];
     g_render_level = level;
     g_frame_queued = false;
-    prepare_frame_fade_state();
-    g_in_gamelevel_render = true;
     uint64_t start = mono_us();
-    orig_GameLevelRender(level);
-    g_in_gamelevel_render = false;
+    {
+        void* focus_r = get_focused_racer();
+        const Vec3f* rpos = entity_get_pos(focus_r ? focus_r : g_player_racer);
+        a8fc::Vec3 fc_fb = valid_pos(rpos) ? a8fc::Vec3{rpos->x, rpos->y, rpos->z} : a8fc::Vec3{0.f, 0.f, 5.f};
+        a8fc::ScopedFreeCam fc_guard(level, &fc_fb, valid_pos(rpos));
+        prepare_frame_fade_state();
+        g_in_gamelevel_render = true;
+        orig_GameLevelRender(level);
+        g_in_gamelevel_render = false;
+    }
     g_render_level = nullptr;
     gfx[0x327] = sv_refract;
     gfx[0x285] = sv_shadow;
@@ -4866,11 +5569,14 @@ static bool hook_UpdateRailMode(void* ctrl, uint32_t dt) {
             return false;
         }
     }
+    uint32_t rail_dt = (racer && racer != g_player_racer)
+        ? a8cheat::scale_rail_ai_dt(dt, g_sim_tick + (uint32_t)(uintptr_t)ctrl)
+        : dt;
     if (!is_large_race()) {
         if (ecfg_snapshot().ai_equal_forks) {
             apply_equal_fork_routing(ctrl, 120.0f);
         }
-        return orig_UpdateRailMode(ctrl, dt);
+        return orig_UpdateRailMode(ctrl, rail_dt);
     }
     int idx = find_or_link_ctrl(ctrl, racer);
     if (idx < 0 || g_ai[idx].non_rail) return orig_UpdateRailMode(ctrl, dt);
@@ -4913,7 +5619,7 @@ static bool hook_UpdateRailMode(void* ctrl, uint32_t dt) {
     void* owner = g_rail_owner;
     g_rail_owner = ctrl;
     g_rail_override = a.want_rail ? 1u : 2u;
-    bool res = orig_UpdateRailMode(ctrl, dt);
+    bool res = orig_UpdateRailMode(ctrl, rail_dt);
     g_rail_owner = owner;
     g_rail_override = previous;
 
@@ -4934,6 +5640,7 @@ static bool hook_UpdateRailMode(void* ctrl, uint32_t dt) {
                 a.rail_pos_valid = false;
                 a.smooth_valid = 0;
                 a.rail_airborne = 0;
+                a.on_magnetic = 0;
             }
             a.tier = SimTier::Physical;
         } else if (a.tier == SimTier::Physical) {
@@ -5062,17 +5769,6 @@ extern "C" __attribute__((naked,used)) void a8eng_make_rot_from_dir_up(
     );
 }
 
-static inline Vec3f vec3_norm(const Vec3f& v, const Vec3f& fallback) {
-    float l2 = v.x * v.x + v.y * v.y + v.z * v.z;
-    if (!isfinite(l2) || l2 < 1e-8f) return fallback;
-    float inv = 1.0f / sqrtf(l2);
-    return {v.x * inv, v.y * inv, v.z * inv};
-}
-
-static inline float vec3_dot(const Vec3f& a, const Vec3f& b) {
-    return a.x * b.x + a.y * b.y + a.z * b.z;
-}
-
 static inline Quat4f quat_nlerp(const Quat4f& q1, const Quat4f& q2_in, float alpha) {
     Quat4f q2 = q2_in;
     float dot = q1.x * q2.x + q1.y * q2.y + q1.z * q2.z + q1.w * q2.w;
@@ -5185,21 +5881,63 @@ static bool eval_hermite_rail(void* ctrl, const char* curSeg, float t,
 extern "C" void a8eng_apply_rail_pose(void* ctrl, const void* seg, Vec3f* pos, Quat4f* rot) {
     auto* a = lane_slot(ctrl);
     if (!a || !seg || !valid_pos(pos)) return;
-    Vec3f basis;
-    memcpy(&basis, (const char*)seg + 0x24, sizeof(basis));
-    if (!valid_pos(&basis)) return;
+    Vec3f basis, seg_dir;
+    memcpy(&seg_dir, (const char*)seg + 0x18, sizeof(seg_dir));
+    memcpy(&basis,   (const char*)seg + 0x24, sizeof(basis));
+    if (!valid_pos(&basis) || !valid_pos(&seg_dir)) return;
+    seg_dir = vec3_norm(seg_dir, {1.0f, 0.0f, 0.0f});
     float t = *(float*)((char*)ctrl + 0x74);
     float dt_sec = (g_race_elapsed_ms - a->lane_ms) * 0.001f;
     float prev_lane = a->lane_cur;
     float lane = compute_wide_lane_meters(*a, lane_bounds(seg, t, true), dt_sec, false);
 
-    // Limit full Hermite + tangent-plane solver to near/mid-range (< 280m) where cars are clearly visible;
-    // far cars (> 280m) stay on the ultra-cheap path so 2048-car ai_ms stays minimal.
-    bool do_smooth = g_frame_ecfg.rail_smooth_motion && rot && (a->dist2 < 280.f * 280.f);
+    // Query static 3D surface frame for this (seg, bin) — O(1) once cached!
+    // Allows even distant visible cars (up to 600m) to align cleanly on Sector 8 / Terra 9 magnetic loops!
+    Vec3f hint_up = a->smooth_valid ? a->smooth_up : Vec3f{0.0f, 0.0f, 1.0f};
+    bool allow_sf_req = g_frame_ecfg.rail_ground_snap && (a->selected_for_render || a->dist2 < 600.f * 600.f);
+    SegSurfSample* sf = g_frame_ecfg.rail_ground_snap
+        ? seg_surf_for(seg, t, *pos, seg_dir, hint_up, allow_sf_req)
+        : nullptr;
+    bool is_mag_seg = (sf && sf->done && sf->valid && sf->is_magnetic);
+
+    // Limit full Hermite + per-lane smooth solver to near/mid-range (< 360m);
+    // far cars (> 360m) use the ultra-cheap path, STILL applying cached magnetic 3D alignment!
+    bool do_smooth = g_frame_ecfg.rail_smooth_motion && rot && (a->dist2 < 360.f * 360.f);
 
     if (!do_smooth) {
         a->smooth_valid = 0;
         a->rail_airborne = 0;
+        a->on_magnetic = 0;
+        if (is_mag_seg) {
+            Vec3f surf_up = sf->normal;
+            Vec3f rside = vec3_norm(vec3_cross(seg_dir, surf_up), basis);
+            float coff = vec3_dot(vec3_sub(sf->hit_pos, sf->spline_pos), surf_up);
+            if (!isfinite(coff)) coff = 0.0f;
+            if (coff >  6.0f) coff =  6.0f;
+            if (coff < -14.0f) coff = -14.0f;
+            float eff_lane = lane;
+            if (sf->is_tube) {
+                eff_lane = clamp_offset(eff_lane * 0.55f, 3.2f);
+            } else if (*(const float*)((const char*)seg + 0x44) == 200.f) {
+                eff_lane = clamp_offset(eff_lane, 5.0f);
+            }
+            Vec3f shifted = vec3_add(*pos, vec3_scale(surf_up, coff + g_car_z_bias));
+            shifted = vec3_add(shifted, vec3_scale(rside, eff_lane));
+            if (!valid_pos(&shifted)) return;
+            if (!a->want_rail) {
+                shifted.z -= 1.0f;
+                shifted = vec3_add(shifted, vec3_scale(surf_up, 0.15f));
+            }
+            if (rot) {
+                Vec3f fwd = vec3_norm(vec3_sub(seg_dir, vec3_scale(surf_up, vec3_dot(seg_dir, surf_up))), seg_dir);
+                Quat4f mq = *rot;
+                a8eng_make_rot_from_dir_up(g_base + OFF_MAKE_ROT_DIR_UP, &mq, &fwd, &surf_up);
+                if (isfinite(mq.x) && isfinite(mq.y) && isfinite(mq.z) && isfinite(mq.w)) *rot = mq;
+            }
+            a->last_rail_pos = *pos = shifted;
+            a->rail_pos_valid = true;
+            return;
+        }
         Vec3f shifted{pos->x + basis.x * lane, pos->y + basis.y * lane, pos->z + basis.z * lane};
         if (!valid_pos(&shifted)) return;
         if (g_frame_ecfg.rail_ground_snap && (a->selected_for_render || a->dist2 < 220.f * 220.f)) {
@@ -5225,31 +5963,153 @@ extern "C" void a8eng_apply_rail_pose(void* ctrl, const void* seg, Vec3f* pos, Q
     }
 
     // ---- Stage 1: C1 Cubic Hermite Spline Position & Tangent ----
-    Vec3f center = *pos, tangent, side = basis;
-    memcpy(&tangent, (const char*)seg + 0x18, sizeof(tangent));
+    Vec3f center = *pos, tangent = seg_dir, side = basis;
     eval_hermite_rail(ctrl, (const char*)seg, t, center, tangent, side);
-
-    Vec3f shifted{center.x + side.x * lane, center.y + side.y * lane, center.z + side.z * lane};
-    if (!valid_pos(&shifted)) return;
 
     float s_dt = a->smooth_valid ? (g_race_elapsed_ms - a->smooth_ms) * 0.001f : 0.0167f;
     if (s_dt < 0.004f) s_dt = 0.004f;
-    if (s_dt > 0.12f)  s_dt = 0.12f;
+    if (s_dt > 0.35f)  s_dt = 0.35f; // handles 8x-throttled distant rail steps cleanly
     a->smooth_ms = g_race_elapsed_ms;
 
-    // Estimate horizontal speed (m/s) from rail speed filter at ctrl+0x230
     float speed = *(float*)((char*)ctrl + 0x230);
     if (!isfinite(speed) || speed < 8.0f) speed = 30.0f;
     float lane_vel = (dt_sec > 0.004f && dt_sec < 0.25f) ? ((lane - prev_lane) / dt_sec) : 0.0f;
     if (lane_vel > 10.0f) lane_vel = 10.0f;
     if (lane_vel < -10.0f) lane_vel = -10.0f;
+    float steer_ratio = clamp_offset(lane_vel / speed, 0.22f);
 
-    // ---- Stage 2: Continuous 3D Tangent-Plane Ground-Hug + Safe Ballistic Ramp Arc ----
+    // ========================================================================
+    // Mode 1: Full 3D Non-Horizontal / Magnetic Road Alignment
+    //  Handles banked walls, 90-deg vertical wall-rides, 180-deg inverted Mobius ceilings,
+    //  and 360-deg circular magnetic tubes (Sector 8 & Terra 9) with zero horizontal-Z assumptions!
+    // ========================================================================
+    if (g_frame_ecfg.rail_ground_snap && is_mag_seg) {
+        a->on_magnetic = 1;
+        a->rail_airborne = 0;
+
+        Vec3f surf_up = sf->normal;
+        Vec3f road_side = vec3_norm(vec3_cross(tangent, surf_up), side);
+        float coff = vec3_dot(vec3_sub(sf->hit_pos, sf->spline_pos), surf_up);
+        if (!isfinite(coff)) coff = 0.0f;
+        if (coff >  6.0f) coff =  6.0f;
+        if (coff < -14.0f) coff = -14.0f;
+        Vec3f base_pt = vec3_add(center, vec3_scale(surf_up, coff));
+
+        Vec3f road_pos = vec3_add(base_pt, vec3_scale(surf_up, g_car_z_bias));
+        Vec3f target_up = surf_up;
+
+        if (sf->is_tube) {
+            // Circular / U-shaped magnetic tube: cast radially from inside the tube along
+            // theta = lane_frac * +-62 deg so every lane banks cleanly onto the curved inner wall!
+            float lane_frac = clamp_offset(a->lane_pref, 1.0f);
+            float theta = lane_frac * 1.08f; // +-61.9 deg
+            float ct = cosf(theta), st = sinf(theta);
+            Vec3f ray_dir = vec3_norm({
+                -ct * surf_up.x + st * road_side.x,
+                -ct * surf_up.y + st * road_side.y,
+                -ct * surf_up.z + st * road_side.z
+            }, vec3_scale(surf_up, -1.0f));
+            float lift = (sf->hit_dist < 3.5f) ? (3.5f - sf->hit_dist) : 0.0f;
+            Vec3f tube_org = vec3_add(center, vec3_scale(surf_up, lift));
+            GroundSample* gs = ground_sample_for_3d(seg, t, lane_frac * 7.5f, tube_org, ray_dir, surf_up, true);
+            if (gs && gs->done && gs->has_ground) {
+                float dt_along = vec3_dot(vec3_sub(tube_org, gs->probe_pos), tangent);
+                if (!isfinite(dt_along)) dt_along = 0.0f;
+                Vec3f q_curr = vec3_add(gs->hit_pos, vec3_scale(tangent, dt_along));
+                road_pos  = project_onto_plane_3d(q_curr, gs->hit_pos, gs->normal, g_car_z_bias);
+                target_up = gs->normal;
+            } else {
+                float safe_l = clamp_offset(lane * 0.50f, 3.0f);
+                road_pos  = vec3_add(vec3_add(base_pt, vec3_scale(road_side, safe_l)), vec3_scale(surf_up, g_car_z_bias));
+                target_up = surf_up;
+            }
+        } else {
+            // Banked / vertical / inverted magnetic ribbon: offset strictly along road_side (T x N),
+            // probe along -surf_up, and pull cars inward if their lane goes past the ribbon edge!
+            float eff_lane = lane;
+            if (*(const float*)((const char*)seg + 0x44) == 200.f) {
+                eff_lane = clamp_offset(eff_lane, 5.5f);
+            }
+            Vec3f q_cand = vec3_add(base_pt, vec3_scale(road_side, eff_lane));
+            Vec3f ray_dir = vec3_scale(surf_up, -1.0f);
+            GroundSample* gs = ground_sample_for_3d(seg, t, eff_lane, q_cand, ray_dir, surf_up, false);
+            if (gs && gs->done && gs->has_ground) {
+                road_pos  = project_onto_plane_3d(q_cand, gs->hit_pos, gs->normal, g_car_z_bias);
+                target_up = gs->normal;
+            } else if (gs && gs->done && !gs->has_ground) {
+                // Outside ribbon edge: pull inward onto guaranteed magnetic surface around centerline
+                Vec3f q_in = vec3_add(base_pt, vec3_scale(road_side, eff_lane * 0.30f));
+                road_pos  = vec3_add(q_in, vec3_scale(surf_up, g_car_z_bias));
+                target_up = surf_up;
+            } else {
+                road_pos  = vec3_add(q_cand, vec3_scale(surf_up, g_car_z_bias));
+                target_up = surf_up;
+            }
+        }
+
+        // Smooth 3D offset relative to Hermite center (zero forward lag, smooth across twists/bins!)
+        Vec3f target_off = vec3_sub(road_pos, center);
+        if (!a->smooth_valid) {
+            a->smooth_off = target_off;
+            a->smooth_up  = target_up;
+        } else {
+            float off_a = 1.0f - expf(-20.0f * s_dt);
+            a->smooth_off = {
+                a->smooth_off.x + (target_off.x - a->smooth_off.x) * off_a,
+                a->smooth_off.y + (target_off.y - a->smooth_off.y) * off_a,
+                a->smooth_off.z + (target_off.z - a->smooth_off.z) * off_a
+            };
+            float up_a = 1.0f - expf(-20.0f * s_dt);
+            a->smooth_up = blend_unit_vec3(a->smooth_up, target_up, up_a, tangent);
+        }
+
+        Vec3f shifted = vec3_add(center, a->smooth_off);
+        if (!valid_pos(&shifted)) return;
+        a->smooth_z  = shifted.z;
+        a->smooth_vz = 0.0f;
+        a->ground_dz = shifted.z - center.z;
+        a->ground_inited = true;
+
+        Vec3f eff_side = vec3_norm(vec3_cross(tangent, a->smooth_up), road_side);
+        Vec3f fwd = vec3_add(tangent, vec3_scale(eff_side, steer_ratio));
+        float fd = vec3_dot(fwd, a->smooth_up);
+        fwd = vec3_norm(vec3_sub(fwd, vec3_scale(a->smooth_up, fd)), tangent);
+
+        Quat4f target_q = *rot;
+        a8eng_make_rot_from_dir_up(g_base + OFF_MAKE_ROT_DIR_UP, &target_q, &fwd, &a->smooth_up);
+        if (isfinite(target_q.x) && isfinite(target_q.y) && isfinite(target_q.z) && isfinite(target_q.w)) {
+            if (!a->smooth_valid) {
+                a->smooth_rot = target_q;
+            } else {
+                float rot_a = 1.0f - expf(-22.0f * s_dt);
+                a->smooth_rot = quat_nlerp(a->smooth_rot, target_q, rot_a);
+            }
+            *rot = a->smooth_rot;
+        }
+        if (!a->want_rail) {
+            // Cancel vanilla's +1.0m world-Z lift on Rail->Phys exit & place 0.15m off the magnetic surface!
+            shifted.z -= 1.0f;
+            shifted = vec3_add(shifted, vec3_scale(a->smooth_up, 0.15f));
+        }
+        a->smooth_valid = 1;
+        a->last_rail_pos = *pos = shifted;
+        a->rail_pos_valid = true;
+        return;
+    }
+
+    // ========================================================================
+    // Mode 2: Normal Non-Magnetic Road (Continuous Tangent-Plane Ground-Hug + Ballistic Ramp Arc)
+    // ========================================================================
+    bool exiting_mag = (a->on_magnetic != 0);
+    a->on_magnetic = 0;
+
+    Vec3f shifted{center.x + side.x * lane, center.y + side.y * lane, center.z + side.z * lane};
+    if (!valid_pos(&shifted)) return;
+
     Vec3f target_up{0.0f, 0.0f, 1.0f};
     bool grounded_now = false;
     float spline_z = shifted.z;
 
-    // Geometric slope along heading from smoothed surface normal (noise-free)
     float h_len = sqrtf(tangent.x * tangent.x + tangent.y * tangent.y);
     float tx = (h_len > 1e-4f) ? (tangent.x / h_len) : 1.0f;
     float ty = (h_len > 1e-4f) ? (tangent.y / h_len) : 0.0f;
@@ -5261,11 +6121,6 @@ extern "C" void a8eng_apply_rail_pose(void* ctrl, const void* seg, Vec3f* pos, Q
     if (surf_slope < -0.55f) surf_slope = -0.55f;
 
     if (g_frame_ecfg.rail_ground_snap) {
-        // Choose ray probe Z carefully:
-        //  - On flat road before/beside a rising ramp chord (surf_slope ~ 0 & spline_z > smooth_z + 1.0m):
-        //    probe from smooth_z so we hit the flat asphalt instead of shooting through empty sky.
-        //  - On a real uphill road (surf_slope >= 0.08 or tangent.z >= 0.08 & smooth_z close to spline_z):
-        //    probe from max(spline_z, smooth_z) so the ray ALWAYS starts above rising asphalt (never underground!).
         Vec3f query_pos = shifted;
         if (a->smooth_valid && !a->rail_airborne && fabsf(a->smooth_z - spline_z) < 7.0f) {
             if (fabsf(surf_slope) < 0.08f && spline_z > a->smooth_z + 1.0f) {
@@ -5294,19 +6149,15 @@ extern "C" void a8eng_apply_rail_pose(void* ctrl, const void* seg, Vec3f* pos, Q
             a->rail_airborne = 0;
         } else if (gs && gs->done && gs->has_ground) {
             float road_z = ground_plane_z(*gs, shifted.x, shifted.y) + g_car_z_bias;
-            // Hard ceiling guard against overhead arches/bridges
             if (road_z > spline_z + 2.2f) road_z = spline_z;
 
-            // Expected downhill drop during this step so steep hills NEVER falsely trigger airborne!
             float expected_drop = fmaxf(0.0f, -tangent.z * speed * s_dt) + fmaxf(0.0f, -surf_slope * speed * s_dt);
             float drop_thresh = 2.2f + expected_drop;
 
             if (!a->rail_airborne) {
                 float gap = a->smooth_z - road_z;
-                if (gap > drop_thresh && (surf_slope > 0.16f || gap > 3.5f)) {
-                    // Genuine ramp lip or cliff drop-off onto lower road below!
+                if (!exiting_mag && gap > drop_thresh && (surf_slope > 0.16f || gap > 3.5f)) {
                     a->rail_airborne = 1;
-                    // Gentle capped takeoff velocity — never rocket skyward!
                     a->smooth_vz = (surf_slope > 0.16f) ? fminf(speed * surf_slope * 0.65f, 10.0f) : 0.0f;
                     a->smooth_vz -= 22.0f * s_dt;
                     a->smooth_z  += a->smooth_vz * s_dt;
@@ -5318,7 +6169,6 @@ extern "C" void a8eng_apply_rail_pose(void* ctrl, const void* seg, Vec3f* pos, Q
                         target_up = gs->normal;
                     }
                 } else {
-                    // Feed-forward along true geometric slope -> ZERO steady-state lag on steep uphills!
                     float geom_vz = speed * surf_slope;
                     a->smooth_z += geom_vz * s_dt;
                     float z_a = 1.0f - expf(-24.0f * s_dt);
@@ -5329,7 +6179,6 @@ extern "C" void a8eng_apply_rail_pose(void* ctrl, const void* seg, Vec3f* pos, Q
                     target_up = gs->normal;
                 }
             } else {
-                // Ballistic descent toward lower road
                 a->smooth_vz -= 22.0f * s_dt;
                 a->smooth_z  += a->smooth_vz * s_dt;
                 if (a->smooth_z > spline_z + 1.5f) {
@@ -5347,16 +6196,12 @@ extern "C" void a8eng_apply_rail_pose(void* ctrl, const void* seg, Vec3f* pos, Q
             a->ground_dz = a->smooth_z - spline_z;
             a->ground_inited = true;
         } else if (gs && gs->done && !gs->has_ground) {
-            // Missed raycast (either a real chasm jump OR a steep uphill mesh seam):
-            // NEVER rocket skyward above spline_z! Follow spline_z smoothly if on a hill,
-            // or glide with capped ballistic arc if already airborne.
             float est_z = spline_z + (a->ground_inited ? clamp_offset(a->ground_dz, 1.0f) : 0.0f);
             if (!a->rail_airborne) {
-                if (a->smooth_z > spline_z + 0.3f && surf_slope > 0.16f) {
+                if (!exiting_mag && a->smooth_z > spline_z + 0.3f && surf_slope > 0.16f) {
                     a->rail_airborne = 1;
                     a->smooth_vz = fminf(speed * surf_slope * 0.65f, 10.0f);
                 } else {
-                    // Stay cleanly on the hill / spline without launching into the sky!
                     a->smooth_z += (est_z - a->smooth_z) * (1.0f - expf(-16.0f * s_dt));
                     a->smooth_vz = 0.0f;
                 }
@@ -5375,7 +6220,6 @@ extern "C" void a8eng_apply_rail_pose(void* ctrl, const void* seg, Vec3f* pos, Q
                 }
             }
         } else {
-            // First-visit probe still in flight (~16ms): follow spline slope smoothly with last ground_dz
             if (a->rail_airborne) {
                 a->smooth_vz -= 22.0f * s_dt;
                 a->smooth_z  += a->smooth_vz * s_dt;
@@ -5390,7 +6234,6 @@ extern "C" void a8eng_apply_rail_pose(void* ctrl, const void* seg, Vec3f* pos, Q
         }
         shifted.z = a->smooth_z;
         if (!a->want_rail && grounded_now) {
-            // Trim A8++'s +1.0m Rail->Phys drop to +0.15m when grounded
             shifted.z -= 0.85f;
         }
     } else {
@@ -5399,34 +6242,29 @@ extern "C" void a8eng_apply_rail_pose(void* ctrl, const void* seg, Vec3f* pos, Q
         a->rail_airborne = 0;
     }
 
+    // Keep 3D offset synced so entering a magnetic surface next frame has zero discontinuity
+    a->smooth_off = vec3_sub(shifted, center);
+
     // ---- Stage 3: Smooth Tangent + Road-Normal Orientation + Quaternion Nlerp ----
-    float up_rate = grounded_now ? 14.0f : 6.0f;
+    float up_rate = grounded_now ? 14.0f : (exiting_mag ? 5.0f : 6.0f);
     float up_a = 1.0f - expf(-up_rate * s_dt);
     if (!a->smooth_valid) {
         a->smooth_up = target_up;
     } else {
-        a->smooth_up = vec3_norm({
-            a->smooth_up.x + (target_up.x - a->smooth_up.x) * up_a,
-            a->smooth_up.y + (target_up.y - a->smooth_up.y) * up_a,
-            a->smooth_up.z + (target_up.z - a->smooth_up.z) * up_a
-        }, {0.0f, 0.0f, 1.0f});
+        a->smooth_up = blend_unit_vec3(a->smooth_up, target_up, up_a, tangent);
     }
 
-    float steer_ratio = clamp_offset(lane_vel / speed, 0.22f);
     Vec3f fwd{
         tangent.x + side.x * steer_ratio,
         tangent.y + side.y * steer_ratio,
-        0.0f
+        (grounded_now && a->smooth_up.z > 0.96f) ? 0.0f : tangent.z
     };
     if (grounded_now) {
-        // Project strictly onto the real ground/ramp plane -> ZERO premature nose-up before ramps!
         float d = vec3_dot(fwd, a->smooth_up);
         fwd = {fwd.x - a->smooth_up.x * d, fwd.y - a->smooth_up.y * d, fwd.z - a->smooth_up.z * d};
     } else if (a->rail_airborne) {
         float hz = sqrtf(fwd.x * fwd.x + fwd.y * fwd.y);
         fwd.z = hz * clamp_offset(a->smooth_vz / speed, 0.55f);
-    } else {
-        fwd.z = tangent.z;
     }
     fwd = vec3_norm(fwd, tangent);
 
@@ -5483,9 +6321,17 @@ static inline bool valid_quat(const Quat4f& q) {
     return isfinite(q.x) && isfinite(q.y) && isfinite(q.z) && isfinite(q.w);
 }
 
+static inline void sync_bike_rider_hierarchy(void* vis) {
+    if (!vis || *(uintptr_t*)vis != g_base + OFF_BIKE_VT) return;
+    void* rider_mdl = *(void**)((char*)vis + 0x380);
+    if (!rider_mdl) return;
+    void* rider_root = *(void**)((char*)rider_mdl + 0x70);
+    if (!rider_root || !*(void**)((char*)rider_root + 0xd0)) return;
+    ((void(*)(void*, void*))(g_base + OFF_MODEL_UPDATE_NODE_HIER))(rider_mdl, rider_root);
+}
+
 static void apply_rail_tween(void* vis, AiSlot& a) {
     if (!vis || !g_frame_ecfg.vis_rail_tween || a.tween_valid < 2) return;
-    if (*(uintptr_t*)vis == g_base + OFF_BIKE_VT) return;
     void* model = *(void**)((char*)vis + 0x40);
     if (!model) return;
     void* root = *(void**)((char*)model + 0x70);
@@ -5527,7 +6373,7 @@ static void apply_rail_tween(void* vis, AiSlot& a) {
 }
 
 static void capture_rail_tween_keyframe(void* vis, AiSlot& a) {
-    if (!vis || !g_frame_ecfg.vis_rail_tween || *(uintptr_t*)vis == g_base + OFF_BIKE_VT) {
+    if (!vis || !g_frame_ecfg.vis_rail_tween) {
         a.tween_valid = 0;
         return;
     }
@@ -5626,6 +6472,7 @@ static float eval_entity_fade(EntityFadeState* tab, uint32_t cap, void* ent,
 }
 
 static float eval_small_racer_fade(void* racer) {
+    if (a8fc::is_freecam_enabled()) return 1.0f;
     if (!racer || !g_in_gamelevel_render || !g_fade_ref_valid || !g_frame_ecfg.rail_fade_enabled) return 1.0f;
     if (racer == g_player_racer || racer == g_fade_ref_racer) return 1.0f;
     const Vec3f* pos = entity_get_pos(racer);
@@ -5637,6 +6484,10 @@ static float eval_small_racer_fade(void* racer) {
 }
 
 static void hook_BikeVisRender(void* vis, void* plane) {
+    if (vis && a8fc::is_freecam_enabled()) {
+        a8fc::mark_vehicle_model(*(void**)((char*)vis + 0x40));
+        a8fc::mark_vehicle_model(*(void**)((char*)vis + 0x380));
+    }
     if (is_large_race() && vis) {
         int i = managed_idx(*(void**)((char*)vis + 0x1c8));
         if (i >= 0) {
@@ -5655,6 +6506,9 @@ static void hook_BikeVisRender(void* vis, void* plane) {
             if (hide_rider) {
                 sv_rider_mdl = *(void**)((char*)vis + 0x380);
                 *(void**)((char*)vis + 0x380) = nullptr;
+            }
+            if (!hide_rider) {
+                sync_bike_rider_hierarchy(vis);
             }
             if (a.fade_alpha < 0.995f) {
                 model_fade_set(*(void**)((char*)vis + 0x40), a.fade_alpha);
@@ -5682,6 +6536,9 @@ static void hook_BikeVisRender(void* vis, void* plane) {
 }
 
 static void hook_CarVisRender(void* vis, void* plane) {
+    if (vis && a8fc::is_freecam_enabled()) {
+        a8fc::mark_vehicle_model(*(void**)((char*)vis + 0x40));
+    }
     if (is_large_race() && vis) {
         void* racer = *(void**)((char*)vis + 0x1c8);
         int idx = managed_idx(racer);
@@ -5856,8 +6713,7 @@ static void hook_CarVisXform(void* vis, bool flag) {
             if (!a.selected_for_render && *(uintptr_t*)vis != g_base + OFF_BIKE_VT) return;
             if (a.selected_for_render) {
                 const uint32_t vdiv = visible_rail_div(a, g_frame_ecfg);
-                const bool is_throttled_rail = (vdiv > 1u && !racer_is_physical(a.racer) &&
-                                                *(uintptr_t*)vis != g_base + OFF_BIKE_VT);
+                const bool is_throttled_rail = (vdiv > 1u && !racer_is_physical(a.racer));
                 if (a.refresh_transform) {
                     bool capture = is_throttled_rail && g_frame_ecfg.vis_rail_tween &&
                                    (a.rail_stepped || a.tween_valid == 0);
@@ -6778,12 +7634,56 @@ using FnTrafficUpdateNode = void(*)(void* path, void* node);
 static FnTrafficUpdateNode orig_TrafficUpdateNode = nullptr;
 using FnTrafficCarRender = void(*)(void* car);
 static FnTrafficCarRender orig_TrafficCarRender = nullptr;
+using FnTrafficTooClose = uint32_t(*)(void* path, void* list_node, float min_dist);
+static FnTrafficTooClose orig_TrafficTooClose = nullptr;
+using FnTrafficNodeVis = uint32_t(*)(void* payload);
+static FnTrafficNodeVis orig_TrafficNodeVis = nullptr;
+using FnObstacleRender = void(*)(void* obs);
+static FnObstacleRender orig_ObstacleRender = nullptr;
+
+static inline int64_t get_engine_clock_us(bool use_real_clock) {
+    if (use_real_clock) {
+        return ((int64_t(*)())(g_base + OFF_TIME_NOW_US_FN))();
+    }
+    void** pp = *(void***)(g_base + OFF_GLOBAL_GAME_CLOCK_GOT);
+    void* obj = pp ? *pp : nullptr;
+    return obj ? *(int64_t*)((char*)obj + 0x88) : 0;
+}
 
 // TrafficCar::Render (0x0061b478, vtable 0x02794058+0xF0):
-// Fades no-collision (Ghost-Rail, car+0xF4 == 0) traffic cars smoothly between
-// rail_fade_dist_m and rail_min_vis_m, and smooths fade-in when Bullet physics wakes.
+// - Tags vehicle model for FreeCam map LOD isolation.
+// - Applies 30Hz smooth shimmer (blink_fast_shimmer) to wrecked/disappearing traffic cars.
+// - Fades no-collision (Ghost-Rail) traffic cars smoothly when FreeCam is OFF.
 static void hook_TrafficCarRender(void* car) {
-    if (car && !g_in_restart && g_in_gamelevel_render && g_fade_ref_valid && g_frame_ecfg.rail_fade_enabled) {
+    if (!car) return;
+    if (a8fc::is_freecam_enabled()) {
+        a8fc::mark_vehicle_model(*(void**)((char*)car + 0x2d0));
+    }
+    // 30Hz smooth shimmer for disappearing wrecked traffic cars (replaces vanilla 7.5Hz at 0x61b4f0)
+    if (g_frame_ecfg.blink_fast_shimmer != 0 && *((uint8_t*)car + 0xf2) != 0) {
+        int64_t elapsed = *((uint8_t*)car + 0x148)
+            ? *(int64_t*)((char*)car + 0x150)
+            : (get_engine_clock_us(*((uint8_t*)car + 0x138) != 0) - *(int64_t*)((char*)car + 0x140));
+        if (elapsed < 0) elapsed = 0;
+        char* def = *(char**)((char*)car + 0xf8);
+        if (def) {
+            uint32_t start_us = *(uint32_t*)(def + 0x110);
+            uint32_t dur_us   = *(uint32_t*)(def + 0x114);
+            if ((uint32_t)elapsed > start_us) {
+                *((uint8_t*)car + 0xf3) = 1;
+                if ((uint32_t)elapsed - start_us > dur_us) return;
+                uint8_t* gfx = *(uint8_t**)(g_base + OFF_GLOBAL_GFX_SETTINGS);
+                uint32_t fcnt = gfx ? *(uint32_t*)(gfx + 0x264) : 0u;
+                if ((fcnt & 1u) != 0u) return;
+                // Even frame: temporarily clear wrecked byte so vanilla 7.5Hz check does not hide it
+                *((uint8_t*)car + 0xf2) = 0;
+                orig_TrafficCarRender(car);
+                *((uint8_t*)car + 0xf2) = 1;
+                return;
+            }
+        }
+    }
+    if (!a8fc::is_freecam_enabled() && !g_in_restart && g_in_gamelevel_render && g_fade_ref_valid && g_frame_ecfg.rail_fade_enabled) {
         bool nocoll = (*(uint8_t*)((char*)car + 0xf4) == 0);
         const Vec3f* pos = entity_get_pos(car);
         if (valid_pos(pos)) {
@@ -6808,13 +7708,110 @@ static void hook_TrafficCarRender(void* car) {
     orig_TrafficCarRender(car);
 }
 
+// Obstacle::Render (0x005d4504, vtable slot 0x0278c4d8):
+// Applies the same 30Hz smooth shimmer switch (blink_fast_shimmer) to disappearing broken props/obstacles!
+static void hook_ObstacleRender(void* obs) {
+    if (obs && g_frame_ecfg.blink_fast_shimmer != 0 && *((uint8_t*)obs + 0x128) != 0) {
+        uint8_t* gfx = *(uint8_t**)(g_base + OFF_GLOBAL_GFX_SETTINGS);
+        if (!gfx || !gfx[0x2b2]) return;
+        int64_t elapsed = *((uint8_t*)obs + 0x2b8)
+            ? *(int64_t*)((char*)obs + 0x2c0)
+            : (get_engine_clock_us(*((uint8_t*)obs + 0x2a8) != 0) - *(int64_t*)((char*)obs + 0x2b0));
+        if (elapsed < 0) elapsed = 0;
+        char* def = *(char**)((char*)obs + 0x160);
+        if (def && elapsed > (int64_t)(*(uint32_t*)(def + 0xd4))) {
+            uint32_t fcnt = *(uint32_t*)(gfx + 0x264);
+            if ((fcnt & 1u) != 0u) return;
+            ((void(*)(void*))(g_base + OFF_OBSTACLE_DRAW_BASE))(obs);
+            return;
+        }
+    }
+    orig_ObstacleRender(obs);
+}
+
+// TrafficPath::IsTooCloseToNextNode (bl 0x61fa24 at 0x61f8b4):
+// Fixes massive coordinate pile-up at dist=0 when traffic=2048:
+//  1) Cars on different parallel lanes never block each other.
+//  2) Cars stacked at the same spline coordinate (|next.dist - cur.dist| < 1.5m) never deadlock.
+//  3) Dense highway traffic uses a tighter headway (2.5m) instead of vanilla 7.5m freeze!
+static uint32_t hook_TrafficTooClose(void* path, void* list_node, float min_dist) {
+    if (g_active_quickrace && g_race_cfg.traffic > 0 && path && list_node) {
+        char* head = (char*)path + 0x198;
+        char* next = *(char**)((char*)list_node + 0x08);
+        if (next == head) next = *(char**)((char*)path + 0x1a0);
+        if (next && next != (char*)list_node && next != head) {
+            float cur_d = *(float*)((char*)list_node + 0x78);
+            float nxt_d = *(float*)(next + 0x78);
+            if (fabsf(nxt_d - cur_d) < 1.5f) {
+                return 0u; // break origin pile-up deadlock immediately!
+            }
+            if (ecfg_snapshot().traffic_multilane) {
+                TrafNodeState* s1 = traffic_node_state((char*)list_node + 0x10, false);
+                TrafNodeState* s2 = traffic_node_state(next + 0x10, false);
+                if (s1 && s2 && fabsf(s1->lane_u - s2->lane_u) > 0.14f) {
+                    return 0u; // different parallel lanes pass freely!
+                }
+            }
+        }
+        if (g_race_cfg.traffic >= 128 && min_dist > 2.5f) {
+            min_dist = 2.5f;
+        }
+    }
+    return orig_TrafficTooClose(path, list_node, min_dist);
+}
+
+// TrafficNode::IsVisibleOrNear (0x0061d25c):
+// Vanilla hardcodes a 15px screen-radius test (~160m max) that leaves high-traffic highways sparse.
+// For high custom traffic (>= 32), pack the expanded 512-car pool densely ahead of the active camera!
+static uint32_t hook_TrafficNodeVis(void* payload) {
+    if (g_active_quickrace && g_race_cfg.traffic >= 32 && payload) {
+        const auto* npos = (const Vec3f*)((char*)payload + 0x10);
+        if (valid_pos(npos)) {
+            Vec3f cpos{};
+            Vec3f cfwd{0.f, 0.f, 0.f};
+            bool has_cam = false;
+            bool has_fwd = false;
+            a8fc::Vec3 fc_v{};
+            if (a8fc::get_freecam_pos(&fc_v)) {
+                cpos = {fc_v.x, fc_v.y, fc_v.z};
+                has_cam = true;
+            } else {
+                void* gl = *(void**)(g_base + OFF_GLOBAL_GAMELEVEL);
+                void* cam = gl ? *(void**)((char*)gl + 0xb0) : nullptr;
+                if (cam) {
+                    cpos = *(const Vec3f*)((char*)cam + 0x20);
+                    cfwd = *(const Vec3f*)((char*)cam + 0x40);
+                    has_cam = valid_pos(&cpos);
+                    has_fwd = valid_pos(&cfwd);
+                }
+            }
+            if (has_cam) {
+                float dx = npos->x - cpos.x;
+                float dy = npos->y - cpos.y;
+                float dz = npos->z - cpos.z;
+                float d2 = dx * dx + dy * dy + dz * dz;
+                const EngineConfig ec = ecfg_snapshot();
+                float max_r = fminf(fmaxf((float)ec.far_horizon_m, 350.0f), 850.0f);
+                if (d2 >= max_r * max_r) return 0u;
+                // Keep 150m full 360-deg bubble around camera; further out, prioritize road ahead
+                if (has_fwd && !a8fc::is_freecam_enabled() && d2 > 150.0f * 150.0f) {
+                    float dot = dx * cfwd.x + dy * cfwd.y + dz * cfwd.z;
+                    if (dot < -0.25f * sqrtf(d2)) return 0u;
+                }
+                return 1u;
+            }
+        }
+    }
+    return orig_TrafficNodeVis(payload);
+}
+
 static bool patch_traffic_pool_size(uintptr_t base) {
     void* site = (void*)(base + OFF_TRAFFIC_POOL_INIT_IMM);
     if (*(uint32_t*)site != 0x321c03e1u) { // orr w1, wzr, #0x10
         ENG_LOGW("Unexpected TrafficManager pool opcode: 0x%08x", *(uint32_t*)site);
         return false;
     }
-    return a8hook::patch_insn32(site, 0x52801001u); // mov w1, #128
+    return a8hook::patch_insn32(site, 0x52804001u); // mov w1, #512
 }
 
 static void hook_TrafficUpdateNode(void* path, void* node) {
@@ -6903,6 +7900,23 @@ static void hook_TrafficUpdate(void* tm) {
             gated = true;
         }
     }
+    // Unstick any recycled traffic nodes that reset to dist==0 so they never pile up at the origin!
+    if (g_active_quickrace && g_race_cfg.traffic > 0 && !g_in_restart && npaths > 0 && npaths <= 256) {
+        for (size_t pi = 0; pi < npaths; ++pi) {
+            char* path = (char*)pbeg[pi];
+            if (!path) continue;
+            char* head = path + 0x198;
+            char* cur  = *(char**)(path + 0x1a0);
+            int guard = 0;
+            while (cur && cur != head && guard < 4096) {
+                ++guard;
+                if (*(float*)(cur + 0x78) < 1.0f) {
+                    *((uint8_t*)cur + 0x67) = 0; // clear blocked-by-next flag at origin
+                }
+                cur = *(char**)(cur + 0x08);
+            }
+        }
+    }
     orig_TrafficUpdate(tm);
     if (gated) block_acq = sv_block;
 
@@ -6913,10 +7927,16 @@ static void hook_TrafficUpdate(void* tm) {
     if (g_active_quickrace && g_race_cfg.traffic > 0 && !g_in_restart && npaths > 0 && npaths <= 256) {
         void* focused = get_focused_racer();
         void* ref = focused ? focused : g_player_racer;
+        Vec3f fc_tpos{};
+        a8fc::Vec3 fc_v{};
         const Vec3f* ppos = entity_get_pos(ref);
+        if (a8fc::get_freecam_pos(&fc_v)) {
+            fc_tpos = { fc_v.x, fc_v.y, fc_v.z };
+            ppos = &fc_tpos;
+        }
         if (valid_pos(ppos)) {
             struct TrafCand { void* car; char* list_node; float d2; uint8_t in_bullet; };
-            TrafCand cands[160];
+            TrafCand cands[512];
             int ncand = 0;
             int wrecked_phys = 0;
 
@@ -6937,7 +7957,7 @@ static void hook_TrafficUpdate(void* tm) {
                             uint8_t in_bullet = *(uint8_t*)((char*)car + 0xf4);
                             if (wrecked) {
                                 if (in_bullet) ++wrecked_phys;
-                            } else if (ncand < 160) {
+                            } else if (ncand < 512) {
                                 const auto* npos = (const Vec3f*)(cur + 0x20);
                                 float d2 = valid_pos(npos) ? distance2(*npos, *ppos) : 1e9f;
                                 cands[ncand++] = {car, cur, d2, in_bullet};
@@ -7044,10 +8064,10 @@ static void hook_TrafficGenAll(void* tm) {
     }
 
     float desired_step = (float)(total_len / (double)g_race_cfg.traffic);
-    // With 5-lane lateral spread, consecutive nodes occupy different lanes, allowing denser
-    // highway flow (3.5-10m gap) without bumper-to-bumper overlap; cap total nodes <= 3000.
-    float min_gap = (g_race_cfg.traffic >= 512) ? 3.5f : (g_race_cfg.traffic >= 128 ? 6.0f : 10.0f);
-    float cap_gap = (float)(total_len / 3000.0) - 4.8f;
+    // With 5-lane lateral spread, consecutive nodes occupy different lanes, allowing dense
+    // highway flow (1.0-10m spline gap => 29-74m per-lane spacing); cap total nodes <= 4096.
+    float min_gap = (g_race_cfg.traffic >= 512) ? 1.0f : (g_race_cfg.traffic >= 128 ? 3.0f : 8.0f);
+    float cap_gap = (float)(total_len / 4096.0) - 4.8f;
     if (cap_gap > min_gap) min_gap = cap_gap;
     float target_gap = desired_step - 4.8f;
     if (target_gap < min_gap) target_gap = min_gap;
@@ -7080,7 +8100,7 @@ static void hook_TrafficGenAll(void* tm) {
             cur = *(char**)(cur + 0x08);
         }
     }
-    ENG_DIAG("TrafficGen target=%d paths=%zu totalLen=%.0fm step=%.2fm gap=%.2fm nodes=%zu pool=128",
+    ENG_DIAG("TrafficGen target=%d paths=%zu totalLen=%.0fm step=%.2fm gap=%.2fm nodes=%zu pool=512",
              g_race_cfg.traffic, npaths, total_len, desired_step, target_gap, total_nodes);
 }
 
@@ -7446,6 +8466,15 @@ static EngineHookStatus install_all(uintptr_t base) {
     bool tRend   = (*(uintptr_t*)(base + OFF_TRAFFIC_CAR_VT + 0xf0) == base + OFF_TRAFFIC_CAR_RENDER) &&
         a8hook::patch_vtable_slot(base + OFF_TRAFFIC_CAR_VT, 0xf0,
                                   (void*)hook_TrafficCarRender, (void**)&orig_TrafficCarRender);
+    bool tClose  = (*(uint32_t*)(base + OFF_TRAFFIC_TOO_CLOSE_CALL) == 0x9400005cu) &&
+        a8hook::install_short_call((void*)(base + OFF_TRAFFIC_TOO_CLOSE_CALL),
+                                   (void*)hook_TrafficTooClose, (void**)&orig_TrafficTooClose);
+    bool tVis    = a8hook::install_hook((void*)(base + OFF_TRAFFIC_NODE_VIS),
+                                        (void*)hook_TrafficNodeVis, (void**)&orig_TrafficNodeVis);
+    bool obsRend = (*(uintptr_t*)(base + OFF_OBSTACLE_RENDER_VSLOT) == base + OFF_OBSTACLE_RENDER_FN) &&
+        a8hook::patch_vtable_slot(base + OFF_OBSTACLE_RENDER_VSLOT, 0,
+                                  (void*)hook_ObstacleRender, (void**)&orig_ObstacleRender);
+    ENG_LOGI("Traffic/Obstacle extra hooks tooClose=%d nodeVis=%d obsRend=%d", (int)tClose, (int)tVis, (int)obsRend);
     st.traffic   = tPool && tGen && tUpd && tNode;
     st.hudFix    = a8hook::install_hook((void*)(base + OFF_INGAME_HUD_UPDATE),
                                         (void*)hook_InGameHUDUpdate, (void**)&orig_InGameHUDUpdate);

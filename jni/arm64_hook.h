@@ -448,3 +448,17 @@ void a8pp_call_x8_4(uint64_t fn_addr, void* out_x8, void* a0, void* a1, void* a2
         "br  x16\n"
     );
 }
+
+extern "C" __attribute__((noinline, naked))
+void a8pp_call_x8_5(uint64_t fn_addr, void* out_x8, void* a0, void* a1, void* a2, void* a3, void* a4) {
+    asm volatile(
+        "mov x16, x0\n"
+        "mov x8, x1\n"
+        "mov x0, x2\n"
+        "mov x1, x3\n"
+        "mov x2, x4\n"
+        "mov x3, x5\n"
+        "mov x4, x6\n"
+        "br  x16\n"
+    );
+}

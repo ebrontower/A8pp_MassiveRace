@@ -94,6 +94,9 @@ public final class UserPresetStore {
 
     public static int[] defaultEngineVals() {
         int[] arr = new int[EngineConfigSchema.ENGINE_PARAM_COUNT];
+        arr[6] = 1;  // rail_ground_snap (always ON)
+        arr[7] = 1;  // detach_rail_bullet (always ON)
+        arr[51] = 1; // rail_smooth_motion (always ON)
         for (int i = 0; i < EngineConfigSchema.PARAMS.length; ++i) {
             EngineConfigSchema.ParamDef d = EngineConfigSchema.PARAMS[i];
             arr[d.index] = d.defVal;
@@ -108,9 +111,9 @@ public final class UserPresetStore {
         fast[0]  = 360;
         fast[1]  = 1;
         fast[2]  = 200;
-        fast[3]  = 1800;
+        fast[3]  = 800;
         fast[4]  = 70;
-        fast[5]  = 1500;
+        fast[5]  = 700;
         fast[56] = 1;
         fast[57] = 110;
         fast[9]  = 32;
@@ -135,9 +138,9 @@ public final class UserPresetStore {
         epic[0]  = 1200;
         epic[1]  = 1;
         epic[2]  = 600;
-        epic[3]  = 6000;
+        epic[3]  = 1600;
         epic[4]  = 25;
-        epic[5]  = 6000;
+        epic[5]  = 1600;
         epic[56] = 1;
         epic[57] = 65;
         epic[10] = 144;
@@ -161,16 +164,16 @@ public final class UserPresetStore {
         max[0]  = 2048;
         max[1]  = 0;
         max[2]  = 2048;
-        max[3]  = 10000;
+        max[3]  = 2000;
         max[4]  = 0;
-        max[5]  = 10000;
+        max[5]  = 2000;
         max[56] = 1;
         max[57] = 40;
         max[9]  = 4;
         max[10] = 192;
         max[11] = 96;
-        max[12] = 260;
-        max[13] = 340;
+        max[12] = 220;
+        max[13] = 280;
         max[16] = 128;
         max[17] = 32;
         max[18] = 80;
@@ -182,7 +185,7 @@ public final class UserPresetStore {
         max[24] = 32;
         max[25] = 24;
         max[33] = 48;
-        max[37] = 128;
+        max[37] = 256;
         max[38] = 32;
         max[46] = 300;
         max[47] = 2;
@@ -196,9 +199,12 @@ public final class UserPresetStore {
     }
 
     public static List<UserPreset> loadAll(SharedPreferences prefs) {
+        if (prefs == null) return new ArrayList<>();
+        return parseJson(prefs.getString(KEY_USER_PRESETS, ""));
+    }
+
+    public static List<UserPreset> parseJson(String raw) {
         List<UserPreset> list = new ArrayList<>();
-        if (prefs == null) return list;
-        String raw = prefs.getString(KEY_USER_PRESETS, "");
         if (raw == null || raw.isEmpty()) return list;
         try {
             JSONArray arr = new JSONArray(raw);
@@ -241,8 +247,8 @@ public final class UserPresetStore {
         return list;
     }
 
-    public static void saveAll(SharedPreferences prefs, List<UserPreset> list) {
-        if (prefs == null) return;
+    public static String toJson(List<UserPreset> list) {
+        if (list == null) return "[]";
         try {
             JSONArray arr = new JSONArray();
             for (int i = 0; i < list.size(); ++i) {
@@ -272,8 +278,15 @@ public final class UserPresetStore {
 
                 arr.put(o);
             }
-            prefs.edit().putString(KEY_USER_PRESETS, arr.toString()).commit();
-        } catch (Throwable ignored) {}
+            return arr.toString();
+        } catch (Throwable ignored) {
+            return "[]";
+        }
+    }
+
+    public static void saveAll(SharedPreferences prefs, List<UserPreset> list) {
+        if (prefs == null) return;
+        prefs.edit().putString(KEY_USER_PRESETS, toJson(list)).commit();
     }
 
     public static UserPreset createFromValues(String name, boolean includeRace, int[] engineVals,

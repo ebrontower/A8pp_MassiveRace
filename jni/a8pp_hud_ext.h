@@ -51,6 +51,8 @@ static constexpr uint64_t OFF_SPRITEBASE_GET_TRK_PIV  = 0x01a2ec3c;
 static constexpr uint64_t OFF_SPRITEBASE_SET_AABB     = 0x01a2ec70;
 static constexpr uint64_t OFF_SPRITEBASE_ENABLE_AABB  = 0x01a2ecb4;
 static constexpr uint64_t OFF_SPRITEBASE_SET_POS_KF   = 0x01a2eccc;
+static constexpr uint64_t OFF_SPRITEBASE_SET_SCL_KF   = 0x01a2ee6c;
+static constexpr uint64_t OFF_SPRITEBASE_COMP_TRK_AABB= 0x01a2fb84; // X8 returns AABB4
 static constexpr uint64_t OFF_SPRITEBASE_COMP_AABB    = 0x01a2fccc; // X8 returns AABB4
 static constexpr uint64_t OFF_SPRITE_CTOR_BASE_MOVIE  = 0x01a30014; // Sprite(SpriteBase&, uint32_t movieIdx)
 
@@ -574,6 +576,7 @@ static unsigned draw_ready(void* gmr, size_t index, char* it) {
 // a68b88 copies the native four-car visual budget into +2c. Substitute
 // only during DrawFlyingHUD. Keep the native async ray and timer intact.
 static void hook_DrawFlying(void* gmr) {
+    if (a8fc::is_freecam_enabled()) return;
     if (!gmr || gmr != markers.gmr || !markers.n) return orig_DrawFlying(gmr);
     ++markers.passes;
     auto list = hud_list(gmr);
@@ -634,6 +637,8 @@ static void hook_UpdateHudVis(void* gmr, uint32_t dt) {
     if (!focused) return orig_UpdateHudVis(gmr, dt);
     auto vt = *(void***)focused;
     const float* ref = ((const float*(*)(void*))vt[0xa0/8])(focused);
+    a8fc::Vec3 fc_ref_v{};
+    if (a8fc::get_freecam_pos(&fc_ref_v)) ref = &fc_ref_v.x;
     if (!ref) return orig_UpdateHudVis(gmr, dt);
 
     unsigned f29=0, f2c=0, f21=0, f20=0, visible=0, widgets=0, bit3=0, rays=0;
@@ -704,7 +709,6 @@ static void hook_UpdateHudVis(void* gmr, uint32_t dt) {
 
 static void* orig_Position;
 static void* orig_BannerSprite;
-static void* orig_BannerText;
 static bool banner_enabled;
 
 static const char* jet_text(const JetString* s) {
@@ -785,29 +789,344 @@ static uint32_t banner_rank(void* data) {
     return rank;
 }
 
-extern "C" __attribute__((visibility("hidden"), used)) void a8hud_banner_sprite(void* loader, void* req, void* out, void* data) {
-    if (banner_rank(data) > 32) {
-        ((void(*)(void*))(g_base + 0x1a2ffd8))(out);
-        return;
-    }
-    a8pp_call_x8_2((uintptr_t)orig_BannerSprite, out, loader, req);
+// ============================================================================
+// Dynamic Multi-Digit End-Race Rank Badge (Sprites/position_finalrace/Movie_end_race_N)
+// Vanilla position_finalrace only defines Movie_end_race_4..Movie_end_race_32
+// using digit modules number_0..number_9. For ranks > 32 (or any missing movie),
+// dynamically construct Movie_end_race_N inside position_finalrace using its
+// native digit modules, centered and auto-scaled to fit inside the silver ring.
+// ============================================================================
+struct EndRaceDigitInfo {
+    uint32_t  mod;
+    PivotData pivot;
+    float     w;
+    float     h;
+    float     offX; // visual center X minus keyframe posX (at native scale)
+    float     offY; // visual center Y minus keyframe posY (at native scale)
+    float     sclX; // native frame-0 scale X
+    float     sclY; // native frame-0 scale Y
+};
+
+static void*            g_endrace_sb = nullptr;
+static bool             g_endrace_digits_ready = false;
+static EndRaceDigitInfo g_endrace_digits[10] = {};
+static float            g_endrace_ref_cx = 0.0f;
+static float            g_endrace_ref_cy = 0.0f;
+static float            g_endrace_ref_2w = 100.0f;
+static float            g_endrace_ref_minY = -50.0f;
+static float            g_endrace_ref_maxY = 50.0f;
+static float            g_endrace_native_gap = 0.0f;
+
+static int32_t find_sb_movie(void* sb, const char* name) {
+    JetString jname{};
+    jstr_init(jname, name);
+    int32_t idx = ((int32_t(*)(void*, const JetString*))(g_base + OFF_SPRITEBASE_GET_MOVIE))(sb, &jname);
+    jstr_free(jname);
+    return idx;
 }
 
-extern "C" __attribute__((visibility("hidden"), used)) void a8hud_banner_text(JetString* out, const char* original, void* data) {
-    uint32_t rank = banner_rank(data);
-    char buf[128];
-    if (rank > 32 && orig_Position) {
-        format_rank_text(buf, rank);
-        original = buf;
+static bool read_endrace_digit_track(void* sb, uint32_t movieIdx, uint32_t trkIdx, EndRaceDigitInfo& out) {
+    auto fn_get_mod = (uint32_t(*)(void*, uint32_t, uint32_t))(g_base + OFF_SPRITEBASE_GET_TRK_MOD);
+    auto fn_get_piv = (const PivotData*(*)(void*, uint32_t, uint32_t))(g_base + OFF_SPRITEBASE_GET_TRK_PIV);
+    char* movies = *(char**)((char*)sb + 0x50);
+    if (!movies) return false;
+    char* tracks = *(char**)(movies + (size_t)movieIdx * 0x38 + 0x08);
+    if (!tracks) return false;
+    char* trk = tracks + (size_t)trkIdx * 0xb0;
+
+    out.mod = fn_get_mod(sb, movieIdx, trkIdx);
+    const PivotData* piv = fn_get_piv(sb, movieIdx, trkIdx);
+    out.pivot = piv ? *piv : PivotData{};
+
+    float posX = 0.0f, posY = 0.0f;
+    auto* posBeg = *(PositionKeyFrame**)(trk + 0x10);
+    auto* posEnd = *(PositionKeyFrame**)(trk + 0x18);
+    if (posBeg && posEnd > posBeg) {
+        if (isfinite(posBeg->x)) posX = posBeg->x;
+        if (isfinite(posBeg->y)) posY = posBeg->y;
     }
-    ((void(*)(JetString*, const char*))orig_BannerText)(out, original);
+
+    float sclX = 1.0f, sclY = 1.0f;
+    auto* sclBeg = *(PositionKeyFrame**)(trk + 0x50);
+    auto* sclEnd = *(PositionKeyFrame**)(trk + 0x58);
+    if (sclBeg && sclEnd > sclBeg) {
+        if (isfinite(sclBeg->x) && sclBeg->x > 0.05f && sclBeg->x < 20.0f) sclX = sclBeg->x;
+        if (isfinite(sclBeg->y) && sclBeg->y > 0.05f && sclBeg->y < 20.0f) sclY = sclBeg->y;
+    }
+    out.sclX = sclX;
+    out.sclY = sclY;
+
+    static const float kIdMat3[9] = {1.0f,0.0f,0.0f, 0.0f,1.0f,0.0f, 0.0f,0.0f,1.0f};
+    AABB4 box{};
+    a8pp_call_x8_5(g_base + OFF_SPRITEBASE_COMP_TRK_AABB, &box, sb,
+                   (void*)(uintptr_t)movieIdx, (void*)(uintptr_t)trkIdx, nullptr, (void*)kIdMat3);
+    float w = box.maxX - box.minX;
+    float h = box.maxY - box.minY;
+    if (!isfinite(w) || !isfinite(h) || w < 2.0f || w > 1000.0f || h < 2.0f || h > 1000.0f) {
+        return false;
+    }
+    out.w = w;
+    out.h = h;
+    out.offX = 0.5f * (box.minX + box.maxX) - posX;
+    out.offY = 0.5f * (box.minY + box.maxY) - posY;
+    return true;
+}
+
+static bool init_endrace_digit_atlas(void* sb) {
+    if (!sb) return false;
+    if (sb == g_endrace_sb && g_endrace_digits_ready) return true;
+    g_endrace_sb = sb;
+    g_endrace_digits_ready = false;
+
+    auto fn_trk_cnt = (uint32_t(*)(void*, uint32_t))(g_base + OFF_SPRITEBASE_GET_TRK_CNT);
+    auto fn_get_mod = (uint32_t(*)(void*, uint32_t, uint32_t))(g_base + OFF_SPRITEBASE_GET_TRK_MOD);
+
+    // Digits '4'..'9' come from single-track Movie_end_race_4..Movie_end_race_9.
+    for (int d = 4; d <= 9; ++d) {
+        char mname[32];
+        snprintf(mname, sizeof(mname), "Movie_end_race_%d", d);
+        int32_t m = find_sb_movie(sb, mname);
+        if (m < 0 || fn_trk_cnt(sb, (uint32_t)m) < 1) {
+            HUD_DIAG("EndRaceRank atlas missing %s", mname);
+            return false;
+        }
+        if (!read_endrace_digit_track(sb, (uint32_t)m, 0, g_endrace_digits[d])) {
+            HUD_DIAG("EndRaceRank atlas bad track %s", mname);
+            return false;
+        }
+    }
+
+    // Digits '0','1','2','3' come from Movie_end_race_10, 20, 30 (order-independent via shared '0').
+    int32_t m10 = find_sb_movie(sb, "Movie_end_race_10");
+    int32_t m20 = find_sb_movie(sb, "Movie_end_race_20");
+    int32_t m30 = find_sb_movie(sb, "Movie_end_race_30");
+    if (m10 < 0 || m20 < 0 || m30 < 0 ||
+        fn_trk_cnt(sb, (uint32_t)m10) < 2 ||
+        fn_trk_cnt(sb, (uint32_t)m20) < 2 ||
+        fn_trk_cnt(sb, (uint32_t)m30) < 2) {
+        HUD_DIAG("EndRaceRank atlas missing 10/20/30 (%d/%d/%d)", m10, m20, m30);
+        return false;
+    }
+
+    uint32_t m10_0 = fn_get_mod(sb, (uint32_t)m10, 0);
+    uint32_t m10_1 = fn_get_mod(sb, (uint32_t)m10, 1);
+    uint32_t m20_0 = fn_get_mod(sb, (uint32_t)m20, 0);
+    uint32_t m20_1 = fn_get_mod(sb, (uint32_t)m20, 1);
+    uint32_t m30_0 = fn_get_mod(sb, (uint32_t)m30, 0);
+    uint32_t m30_1 = fn_get_mod(sb, (uint32_t)m30, 1);
+
+    uint32_t t0_10 = 1, t1_10 = 0;
+    if (m10_1 == m20_0 || m10_1 == m20_1) {
+        t0_10 = 1; t1_10 = 0;
+    } else if (m10_0 == m20_0 || m10_0 == m20_1) {
+        t0_10 = 0; t1_10 = 1;
+    } else {
+        HUD_DIAG("EndRaceRank atlas cannot identify '0' (%u,%u vs %u,%u)", m10_0, m10_1, m20_0, m20_1);
+        return false;
+    }
+    uint32_t mod0  = (t0_10 == 0) ? m10_0 : m10_1;
+    uint32_t t2_20 = (m20_0 == mod0) ? 1u : 0u;
+    uint32_t t3_30 = (m30_0 == mod0) ? 1u : 0u;
+    (void)m30_1;
+
+    if (!read_endrace_digit_track(sb, (uint32_t)m10, t0_10, g_endrace_digits[0]) ||
+        !read_endrace_digit_track(sb, (uint32_t)m10, t1_10, g_endrace_digits[1]) ||
+        !read_endrace_digit_track(sb, (uint32_t)m20, t2_20, g_endrace_digits[2]) ||
+        !read_endrace_digit_track(sb, (uint32_t)m30, t3_30, g_endrace_digits[3])) {
+        HUD_DIAG("EndRaceRank atlas failed reading 0..3");
+        return false;
+    }
+
+    // Measure reference 2-digit layout & kerning from Movie_end_race_32 (fallback Movie_end_race_10).
+    int32_t refM = find_sb_movie(sb, "Movie_end_race_32");
+    if (refM < 0 || fn_trk_cnt(sb, (uint32_t)refM) < 2) refM = m10;
+
+    static const float kIdMat3[9] = {1.0f,0.0f,0.0f, 0.0f,1.0f,0.0f, 0.0f,0.0f,1.0f};
+    AABB4 refBox{};
+    a8pp_call_x8_4(g_base + OFF_SPRITEBASE_COMP_AABB, &refBox, sb,
+                   (void*)(uintptr_t)(uint32_t)refM, nullptr, (void*)kIdMat3);
+    g_endrace_ref_cx   = 0.5f * (refBox.minX + refBox.maxX);
+    g_endrace_ref_cy   = 0.5f * (refBox.minY + refBox.maxY);
+    g_endrace_ref_2w   = refBox.maxX - refBox.minX;
+    g_endrace_ref_minY = refBox.minY;
+    g_endrace_ref_maxY = refBox.maxY;
+    if (!isfinite(g_endrace_ref_2w) || g_endrace_ref_2w < 10.0f) {
+        g_endrace_ref_2w = g_endrace_digits[3].w + g_endrace_digits[2].w;
+    }
+
+    AABB4 b0{}, b1{};
+    a8pp_call_x8_5(g_base + OFF_SPRITEBASE_COMP_TRK_AABB, &b0, sb,
+                   (void*)(uintptr_t)(uint32_t)refM, (void*)(uintptr_t)0, nullptr, (void*)kIdMat3);
+    a8pp_call_x8_5(g_base + OFF_SPRITEBASE_COMP_TRK_AABB, &b1, sb,
+                   (void*)(uintptr_t)(uint32_t)refM, (void*)(uintptr_t)1, nullptr, (void*)kIdMat3);
+    float gap = (b0.minX <= b1.minX) ? (b1.minX - b0.maxX) : (b0.minX - b1.maxX);
+    float lim = g_endrace_digits[8].w * 0.25f;
+    if (!isfinite(gap)) gap = 0.0f;
+    if (gap < -lim) gap = -lim;
+    if (gap >  lim) gap =  lim;
+    g_endrace_native_gap = gap;
+
+    g_endrace_digits_ready = true;
+    HUD_DIAG("EndRaceRank atlas ready sb=%p refBox=[%.1f..%.1f, %.1f..%.1f] gap=%.1f "
+             "w0=%.1f w1=%.1f w8=%.1f h8=%.1f off8=(%.1f,%.1f) scl8=(%.2f,%.2f)",
+             sb, refBox.minX, refBox.maxX, refBox.minY, refBox.maxY, gap,
+             g_endrace_digits[0].w, g_endrace_digits[1].w, g_endrace_digits[8].w, g_endrace_digits[8].h,
+             g_endrace_digits[8].offX, g_endrace_digits[8].offY,
+             g_endrace_digits[8].sclX, g_endrace_digits[8].sclY);
+    return true;
+}
+
+static uint32_t get_or_build_endrace_rank_movie(void* sb, uint32_t rank) {
+    char mname[40];
+    snprintf(mname, sizeof(mname), "Movie_end_race_%u", rank);
+    JetString jname{};
+    jstr_init(jname, mname);
+
+    auto fn_get_movie = (int32_t(*)(void*, const JetString*))(g_base + OFF_SPRITEBASE_GET_MOVIE);
+    auto fn_trk_cnt   = (uint32_t(*)(void*, uint32_t))(g_base + OFF_SPRITEBASE_GET_TRK_CNT);
+    auto fn_aabb_en   = (bool(*)(void*, uint32_t))(g_base + 0x1a2eca0);
+
+    int32_t existing = fn_get_movie(sb, &jname);
+    if (existing >= 0) {
+        jstr_free(jname);
+        if (fn_trk_cnt(sb, (uint32_t)existing) > 0 && fn_aabb_en(sb, (uint32_t)existing)) {
+            return (uint32_t)existing;
+        }
+        return UINT32_MAX;
+    }
+
+    if (!init_endrace_digit_atlas(sb)) {
+        jstr_free(jname);
+        return UINT32_MAX;
+    }
+
+    auto fn_add_movie = (uint32_t(*)(void*, const JetString*))(g_base + OFF_SPRITEBASE_ADD_MOVIE);
+    auto fn_add_track = (uint32_t(*)(void*, uint32_t))(g_base + OFF_SPRITEBASE_ADD_TRACK);
+    auto fn_set_mod   = (void(*)(void*, uint32_t, uint32_t, uint32_t))(g_base + OFF_SPRITEBASE_SET_TRK_MOD);
+    auto fn_set_piv   = (void(*)(void*, uint32_t, uint32_t, const PivotData*))(g_base + OFF_SPRITEBASE_SET_TRK_PIV);
+    auto fn_set_poskf = (void(*)(void*, uint32_t, uint32_t, PosKFVector*))(g_base + OFF_SPRITEBASE_SET_POS_KF);
+    auto fn_set_sclkf = (void(*)(void*, uint32_t, uint32_t, PosKFVector*))(g_base + OFF_SPRITEBASE_SET_SCL_KF);
+    auto fn_set_aabb  = (void(*)(void*, uint32_t, const AABB4*))(g_base + OFF_SPRITEBASE_SET_AABB);
+    auto fn_en_aabb   = (void(*)(void*, uint32_t, bool))(g_base + OFF_SPRITEBASE_ENABLE_AABB);
+
+    uint32_t movieIdx = fn_add_movie(sb, &jname);
+    jstr_free(jname);
+    if (movieIdx == UINT32_MAX) return UINT32_MAX;
+
+    char digits[16];
+    int n = snprintf(digits, sizeof(digits), "%u", rank);
+    if (n < 1) n = 1;
+    if (n > 10) n = 10;
+
+    float gap = g_endrace_native_gap;
+    if (n == 3 && gap > 0.0f) gap *= 0.70f;
+    else if (n >= 4 && gap > 0.0f) gap *= 0.40f;
+
+    float unscaledW = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        int d = digits[i] - '0';
+        if (d < 0 || d > 9) d = 0;
+        unscaledW += g_endrace_digits[d].w;
+    }
+    if (n > 1) unscaledW += (float)(n - 1) * gap;
+
+    // Fit cleanly inside the circular checkered badge (2-digit stays 1.0x, 3/4+ digits scale smoothly).
+    float maxW = g_endrace_ref_2w * 1.15f;
+    float s = (unscaledW > maxW && maxW > 1.0f) ? (maxW / unscaledW) : 1.0f;
+    if (s < 0.25f) s = 0.25f;
+    if (s > 1.00f) s = 1.00f;
+
+    float curX = g_endrace_ref_cx - (unscaledW * s) * 0.5f;
+    for (int i = 0; i < n; ++i) {
+        int d = digits[i] - '0';
+        if (d < 0 || d > 9) d = 0;
+        const auto& info = g_endrace_digits[d];
+
+        uint32_t trk = fn_add_track(sb, movieIdx);
+        if (trk == UINT32_MAX) return UINT32_MAX;
+        fn_set_mod(sb, movieIdx, trk, info.mod);
+        fn_set_piv(sb, movieIdx, trk, &info.pivot);
+
+        float dw = info.w * s;
+        float desiredCX = curX + dw * 0.5f;
+        float desiredCY = g_endrace_ref_cy;
+        curX += dw + gap * s;
+
+        float px = desiredCX - info.offX * s;
+        float py = desiredCY - info.offY * s;
+        float sx = info.sclX * s;
+        float sy = info.sclY * s;
+
+        auto* pkf = (PositionKeyFrame*)game_op_new(sizeof(PositionKeyFrame));
+        if (!pkf) return UINT32_MAX;
+        pkf->time = 0; pkf->interp = 1; pkf->pad = 0; pkf->x = px; pkf->y = py;
+        PosKFVector pvec{ pkf, pkf + 1, pkf + 1 };
+        fn_set_poskf(sb, movieIdx, trk, &pvec);
+
+        auto* skf = (PositionKeyFrame*)game_op_new(sizeof(PositionKeyFrame));
+        if (!skf) return UINT32_MAX;
+        skf->time = 0; skf->interp = 1; skf->pad = 0; skf->x = sx; skf->y = sy;
+        PosKFVector svec{ skf, skf + 1, skf + 1 };
+        fn_set_sclkf(sb, movieIdx, trk, &svec);
+    }
+
+    static const float kIdMat3[9] = {1.0f,0.0f,0.0f, 0.0f,1.0f,0.0f, 0.0f,0.0f,1.0f};
+    AABB4 aabb{};
+    a8pp_call_x8_4(g_base + OFF_SPRITEBASE_COMP_AABB, &aabb, sb,
+                   (void*)(uintptr_t)movieIdx, nullptr, (void*)kIdMat3);
+    if (!isfinite(aabb.maxX - aabb.minX) || !isfinite(aabb.maxY - aabb.minY) ||
+        aabb.maxX <= aabb.minX || aabb.maxY <= aabb.minY) {
+        return UINT32_MAX;
+    }
+    // Preserve native vertical band so SpriteWidget aspect-ratio fitting keeps scaled 3/4-digit ranks inside the ring.
+    if (aabb.minY > g_endrace_ref_minY) aabb.minY = g_endrace_ref_minY;
+    if (aabb.maxY < g_endrace_ref_maxY) aabb.maxY = g_endrace_ref_maxY;
+    fn_set_aabb(sb, movieIdx, &aabb);
+    fn_en_aabb(sb, movieIdx, true);
+
+    HUD_DIAG("EndRaceRank built rank=%u movieIdx=%u s=%.2f aabb=[%.1f..%.1f, %.1f..%.1f]",
+             rank, movieIdx, s, aabb.minX, aabb.maxX, aabb.minY, aabb.maxY);
+    return movieIdx;
+}
+
+extern "C" __attribute__((visibility("hidden"), used)) void a8hud_banner_sprite(void* loader, void* req, void* out, void* data) {
+    a8pp_call_x8_2((uintptr_t)orig_BannerSprite, out, loader, req);
+    if (!out || *(void**)((char*)out + 0x150) != nullptr) return;
+
+    uint32_t rank = banner_rank(data);
+    if (rank < 4) return;
+
+    JetString* orig_segs = req ? *(JetString**)req : nullptr;
+    JetString* orig_end  = req ? *(JetString**)((char*)req + 8) : nullptr;
+    if (!orig_segs || orig_end - orig_segs < 3) return;
+
+    // Destroy empty Sprite produced by failed GetSprite, then load Movie_end_race_10
+    // in-place to acquire a valid SharedPtr<SpriteBase> and native UI material.
+    ((void(*)(void*))(g_base + 0x477c78))((char*)out + 0x178);
+    ((void(*)(void*))(g_base + 0x1c37a64))(out);
+
+    JetString m10{};
+    jstr_init(m10, "Movie_end_race_10");
+    JetString fake_segs[3] = { orig_segs[0], orig_segs[1], m10 };
+    void* fake_req[2] = { fake_segs, fake_segs + 3 };
+    a8pp_call_x8_2((uintptr_t)orig_BannerSprite, out, loader, fake_req);
+    jstr_free(m10);
+
+    void* sb = *(void**)((char*)out + 0x150);
+    if (!sb) return;
+
+    uint32_t movieIdx = get_or_build_endrace_rank_movie(sb, rank);
+    if (movieIdx != UINT32_MAX) {
+        *(uint32_t*)((char*)out + 0x160) = movieIdx;
+    } else {
+        SharedPtr empty_sp{nullptr, nullptr};
+        ((void(*)(void*, const SharedPtr*))(g_base + 0x602118))((char*)out + 0x150, &empty_sp);
+        *(uint32_t*)((char*)out + 0x160) = 0;
+    }
 }
 
 extern "C" __attribute__((naked)) void a8hud_banner_sprite_shim() {
     asm volatile("ldr x3, [sp, #0x60]\n" "mov x2, x8\n" "b a8hud_banner_sprite\n");
-}
-extern "C" __attribute__((naked)) void a8hud_banner_text_shim() {
-    asm volatile("ldr x2, [sp, #0x60]\n" "b a8hud_banner_text\n");
 }
 
 // ============================================================================
@@ -1057,9 +1376,7 @@ static bool install_all(uintptr_t base) {
     bool position = a8hook::install_hook((void*)(base + 0xa6ae50),
                                           (void*)a8hud_position_shim, &orig_Position);
     banner_enabled = position && *(uint32_t*)(base + 0xa9c7d8) == 0x943da713u &&
-                     *(uint32_t*)(base + 0xa9c8bc) == 0x944433c2u &&
-        a8hook::install_short_call((void*)(base + 0xa9c7d8), (void*)a8hud_banner_sprite_shim, &orig_BannerSprite) &&
-        a8hook::install_short_call((void*)(base + 0xa9c8bc), (void*)a8hud_banner_text_shim, &orig_BannerText);
+        a8hook::install_short_call((void*)(base + 0xa9c7d8), (void*)a8hud_banner_sprite_shim, &orig_BannerSprite);
 
     // 6. Elimination mode preemptive notification banner + restart alive-count resync
     bool elimBanner =

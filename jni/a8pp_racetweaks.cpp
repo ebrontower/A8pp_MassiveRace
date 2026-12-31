@@ -25,8 +25,10 @@
 
 #include "arm64_hook.h"
 #include "a8pp_config.h"
+#include "a8pp_freecam.h"
 #include "a8pp_native_ui.h"
 #include "a8pp_hud_ext.h"
+#include "a8pp_cheats.h"
 #include "a8pp_1024_engine.h"
 #include "a8pp_leaderboard.h"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "A8PP_MOD", __VA_ARGS__)
@@ -399,6 +401,7 @@ static void try_install_hooks() {
     g_lib_base   = r.base;
     g_lib_end    = r.end;
     a8ui::g_base = r.base;
+    a8fc::g_base = r.base;
     LOGI("Found libmyAndroid.so @ %p..%p! Installing verified v2 hooks...", (void*)r.base, (void*)r.end);
 
     cfg_load();
@@ -426,6 +429,8 @@ static void try_install_hooks() {
     a8hud::g_large_race = a8eng::is_large_race;
     bool okHud = a8hud::install_all(r.base);
     a8eng::EngineHookStatus eng = a8eng::install_all(r.base);
+    a8cheat::CheatHookStatus cht = a8cheat::install_all(r.base);
+    a8fc::FreeCamHookStatus fch = a8fc::install_hooks(r.base);
     bool board = a8board::install_all(r.base);
     LOGI("Scoped leaderboard installed=%d", (int)board);
     g_large_race_safe = eng.pool && okHud && eng.aiNames && eng.createAI && okGrid && okGridVec &&
@@ -475,6 +480,11 @@ static void try_install_hooks() {
                         (int)eng.carRender, (int)eng.carLod, (int)eng.carXform, (int)eng.wheels, (int)eng.setup,
                         (int)eng.guard, (int)eng.bike, (int)eng.dirThrot, (int)eng.elimMs, (int)eng.traffic,
                         (int)eng.hudFix, (int)eng.blinkCap);
+                fprintf(f, "freecam: all=%d top=%d gui=%d frust=%d pvs=%d visZ=%d cull=%d lod=%d pfx=%d oil=%d lut=%d wrkFx=%d\n", (int)fch.allHud, (int)fch.topHud, (int)fch.guiHud, (int)fch.frustum, (int)fch.pvsUpd, (int)fch.visZone, (int)fch.sceneCull, (int)fch.modelLod, (int)fch.postFx, (int)fch.screenOil, (int)fch.lutLayer, (int)fch.wreckFx);
+                fprintf(f, "cheat: wreck=%d td=%d col=%d nitro=%d nTrq=%d wheel=%d spd=%d grav=%d skipCin=%d skipCd=%d\n",
+                        (int)cht.setWrecked, (int)cht.applyTakedown, (int)cht.onCollision,
+                        (int)cht.nitroUpdate, (int)cht.nitroTorque, (int)cht.wheelForces,
+                        (int)cht.clampSpeed, (int)cht.gravity, (int)cht.skipCin, (int)cht.skipCd);
                 fprintf(f, "qr: setup=%d upd=%d exit=%d dtor=%d back=%d sel=%d touch=%d\n",
                         (int)okSetup, (int)okUpd, (int)okExit, (int)okDtor, (int)okBack, (int)okSel, (int)okTouch);
                 fclose(f);
@@ -584,6 +594,65 @@ Java_com_a8pp_racetweaks_RaceTweaksHook_nativeIsPopupOpen(JNIEnv*, jclass) {
 JNIEXPORT void JNICALL
 Java_com_a8pp_racetweaks_RaceTweaksHook_nativeRequestClosePopup(JNIEnv*, jclass) {
     a8ui::request_popup_close();
+}
+
+JNIEXPORT void JNICALL
+Java_com_a8pp_racetweaks_RaceTweaksHook_nativeApplyEngineConfigAndSave(JNIEnv* env, jclass, jintArray jValues) {
+    if (!jValues) return;
+    jsize len = env->GetArrayLength(jValues);
+    if (len <= 0) return;
+    jint* ptr = env->GetIntArrayElements(jValues, nullptr);
+    if (ptr) {
+        ecfg_apply_array(ptr, (int)len);
+        env->ReleaseIntArrayElements(jValues, ptr, JNI_ABORT);
+        ecfg_save();
+        a8eng::on_engine_config_updated();
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_a8pp_racetweaks_RaceTweaksHook_nativeSetTimeFrozen(JNIEnv*, jclass, jboolean frozen) {
+    a8fc::set_time_frozen(frozen == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_a8pp_racetweaks_RaceTweaksHook_nativeSetStealthHideHud(JNIEnv*, jclass, jboolean hidden) {
+    a8fc::set_stealth_hide_hud(hidden == JNI_TRUE);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_a8pp_racetweaks_RaceTweaksHook_nativeIsTimeFrozen(JNIEnv*, jclass) {
+    return a8fc::is_time_frozen() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_a8pp_racetweaks_RaceTweaksHook_nativeSetFreeCamEnabled(JNIEnv*, jclass, jboolean enabled) {
+    a8fc::set_freecam_enabled(enabled == JNI_TRUE);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_a8pp_racetweaks_RaceTweaksHook_nativeIsFreeCamEnabled(JNIEnv*, jclass) {
+    return a8fc::is_freecam_enabled() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_a8pp_racetweaks_RaceTweaksHook_nativeSetFreeCamMove(JNIEnv*, jclass, jfloat fwd, jfloat right, jfloat up) {
+    a8fc::set_freecam_move(fwd, right, up);
+}
+
+JNIEXPORT void JNICALL
+Java_com_a8pp_racetweaks_RaceTweaksHook_nativeAddFreeCamLook(JNIEnv*, jclass, jfloat dyaw, jfloat dpitch) {
+    a8fc::add_freecam_look(dyaw, dpitch);
+}
+
+JNIEXPORT void JNICALL
+Java_com_a8pp_racetweaks_RaceTweaksHook_nativeSetFreeCamSpeed(JNIEnv*, jclass, jfloat speedMps) {
+    a8fc::set_freecam_speed(speedMps);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_a8pp_racetweaks_RaceTweaksHook_nativeIsInRace(JNIEnv*, jclass) {
+    return a8fc::is_in_race_scene() ? JNI_TRUE : JNI_FALSE;
 }
 
 } // extern "C"

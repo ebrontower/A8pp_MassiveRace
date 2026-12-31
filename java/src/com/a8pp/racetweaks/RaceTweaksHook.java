@@ -10,7 +10,9 @@ import android.content.IntentFilter;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.Process;
 import android.text.InputType;
@@ -40,45 +42,290 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
     private static String sModulePath;
     private static volatile boolean sNativeLoaded = false;
     private static volatile boolean sEngineHooked = false;
-    private static volatile boolean sKillReceiverRegistered = false;
+    private static volatile boolean sReceiversRegistered = false;
+    private static volatile boolean sOverlayEnabled = false;
     private static XSharedPreferences sXPrefs = null;
     private static WeakReference<Activity> sCurrentActivity = new WeakReference<>(null);
     private static WeakReference<AlertDialog> sActiveDialog = new WeakReference<>(null);
     private static String sConfigDir = EngineConfigSchema.GAME_CFG_DIR;
 
+    // Background worker for non-blocking ContentProvider sync back to companion App
+    private static Handler sBridgeHandler = null;
+    private static Runnable sPendingEngineSync = null;
+
     private static native void nativeInit(String configDir);
     private static native void nativeSetConfigDir(String configDir);
     private static native void nativeApplyEngineConfig(int[] values);
+    private static native void nativeApplyEngineConfigAndSave(int[] values);
     private static native void nativeApplyRaceConfig(long guiTs, int racers, int laps, int elimMs, int knockdown, int traffic);
     private static native void nativeOnLibraryLoaded();
     private static native void nativeOnNumberEntered(long sessionId, int paramId, long value);
     private static native boolean nativeIsPopupOpen();
     private static native void nativeRequestClosePopup();
+    private static native void nativeSetTimeFrozen(boolean frozen);
+    private static native void nativeSetStealthHideHud(boolean hidden);
+    private static native boolean nativeIsTimeFrozen();
+    private static native void nativeSetFreeCamEnabled(boolean enabled);
+    private static native boolean nativeIsFreeCamEnabled();
+    private static native void nativeSetFreeCamMove(float fwd, float right, float up);
+    private static native void nativeAddFreeCamLook(float dyaw, float dpitch);
+    private static native void nativeSetFreeCamSpeed(float speedMps);
+    private static native boolean nativeIsInRace();
+
+    private static synchronized Handler getBridgeHandler() {
+        if (sBridgeHandler == null) {
+            HandlerThread ht = new HandlerThread("A8ppBridgeSync");
+            ht.start();
+            sBridgeHandler = new Handler(ht.getLooper());
+        }
+        return sBridgeHandler;
+    }
+
+    private static final class BridgeCallTask implements Runnable {
+        private final String method;
+        private final Bundle extras;
+        BridgeCallTask(String method, Bundle extras) {
+            this.method = method;
+            this.extras = extras;
+        }
+        @Override public void run() {
+            Activity act = sCurrentActivity.get();
+            if (act == null) return;
+            try {
+                Context ctx = act.getApplicationContext();
+                if (ctx == null) ctx = act;
+                ctx.getContentResolver().call(ConfigBridgeProvider.CONTENT_URI, method, null, extras);
+            } catch (Throwable t) {
+                Log.w(TAG, "Bridge call " + method + " warning: " + t.getMessage());
+            }
+        }
+    }
+
+    private static final class RefreshBridgeTask implements Runnable {
+        @Override public void run() {
+            syncPrefsToNative();
+        }
+    }
+
+    private static void postBridgeEngineSync(int[] values, String activePresetIdOrNull, boolean immediate) {
+        if (values == null) return;
+        int[] copy = new int[values.length];
+        System.arraycopy(values, 0, copy, 0, values.length);
+        Bundle b = new Bundle();
+        b.putIntArray(ConfigBridgeProvider.KEY_ENGINE_VALS, copy);
+        if (activePresetIdOrNull != null) {
+            b.putString(ConfigBridgeProvider.KEY_ACTIVE_PRESET_ID, activePresetIdOrNull);
+        }
+        Handler h = getBridgeHandler();
+        synchronized (RaceTweaksHook.class) {
+            if (sPendingEngineSync != null) {
+                h.removeCallbacks(sPendingEngineSync);
+            }
+            sPendingEngineSync = new BridgeCallTask(ConfigBridgeProvider.METHOD_SET_ENGINE, b);
+            if (immediate) {
+                h.post(sPendingEngineSync);
+            } else {
+                h.postDelayed(sPendingEngineSync, 180L);
+            }
+        }
+    }
+
+    // Bridge helpers called by InGameOverlay
+    static void applyOverlayEngineVals(int[] values, boolean syncBridgeImmediate) {
+        if (!sNativeLoaded || values == null) return;
+        try {
+            nativeApplyEngineConfigAndSave(values);
+        } catch (Throwable t) {
+            Log.w(TAG, "applyOverlayEngineVals error: " + t.getMessage());
+        }
+        postBridgeEngineSync(values, null, syncBridgeImmediate);
+    }
+
+    static void applyOverlayPreset(int[] values, String activePresetId) {
+        if (!sNativeLoaded || values == null) return;
+        try {
+            nativeApplyEngineConfigAndSave(values);
+        } catch (Throwable t) {
+            Log.w(TAG, "applyOverlayPreset error: " + t.getMessage());
+        }
+        postBridgeEngineSync(values, activePresetId != null ? activePresetId : "", true);
+    }
+
+    static void saveOverlayPresets(String userPresetsJson, String activePresetId) {
+        Bundle b = new Bundle();
+        b.putString(ConfigBridgeProvider.KEY_USER_PRESETS, userPresetsJson != null ? userPresetsJson : "[]");
+        if (activePresetId != null) {
+            b.putString(ConfigBridgeProvider.KEY_ACTIVE_PRESET_ID, activePresetId);
+        }
+        getBridgeHandler().post(new BridgeCallTask(ConfigBridgeProvider.METHOD_SET_PRESETS, b));
+    }
+
+    static void refreshOverlayFromBridgeAsync() {
+        getBridgeHandler().post(new RefreshBridgeTask());
+    }
+
+    static void setTimeFrozenFromOverlay(boolean frozen) {
+        if (!sNativeLoaded) return;
+        try {
+            nativeSetTimeFrozen(frozen);
+        } catch (Throwable ignored) {}
+        Bundle b = new Bundle();
+        b.putBoolean(ConfigBridgeProvider.KEY_TIME_FROZEN, frozen);
+        getBridgeHandler().post(new BridgeCallTask(ConfigBridgeProvider.METHOD_SET_TIME_FROZEN, b));
+    }
+
+    static void setStealthHideHudFromOverlay(boolean hidden) {
+        if (!sNativeLoaded) return;
+        try {
+            nativeSetStealthHideHud(hidden);
+        } catch (Throwable ignored) {}
+    }
+
+    static boolean isTimeFrozenNative() {
+        if (!sNativeLoaded) return false;
+        try {
+            return nativeIsTimeFrozen();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static void setFreeCamEnabledFromOverlay(boolean enabled) {
+        if (!sNativeLoaded) return;
+        try {
+            nativeSetFreeCamEnabled(enabled);
+        } catch (Throwable ignored) {}
+    }
+
+    static boolean isFreeCamEnabledNative() {
+        if (!sNativeLoaded) return false;
+        try {
+            return nativeIsFreeCamEnabled();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static void setFreeCamMoveFromOverlay(float fwd, float right, float up) {
+        if (!sNativeLoaded) return;
+        try {
+            nativeSetFreeCamMove(fwd, right, up);
+        } catch (Throwable ignored) {}
+    }
+
+    static void addFreeCamLookFromOverlay(float dyaw, float dpitch) {
+        if (!sNativeLoaded) return;
+        try {
+            nativeAddFreeCamLook(dyaw, dpitch);
+        } catch (Throwable ignored) {}
+    }
+
+    static void setFreeCamSpeedFromOverlay(float speedMps) {
+        if (!sNativeLoaded) return;
+        try {
+            nativeSetFreeCamSpeed(speedMps);
+        } catch (Throwable ignored) {}
+    }
+
+    static void saveFreeCamSpeedFromOverlay(float speedMps) {
+        setFreeCamSpeedFromOverlay(speedMps);
+        Bundle b = new Bundle();
+        b.putFloat(ConfigBridgeProvider.KEY_FREECAM_SPEED, speedMps);
+        getBridgeHandler().post(new BridgeCallTask(ConfigBridgeProvider.METHOD_SET_FREECAM_SPEED, b));
+    }
+
+    private static Bundle queryBridgeGetAll() {
+        Activity act = sCurrentActivity.get();
+        if (act == null) return null;
+        try {
+            Context ctx = act.getApplicationContext();
+            if (ctx == null) ctx = act;
+            return ctx.getContentResolver().call(
+                ConfigBridgeProvider.CONTENT_URI,
+                ConfigBridgeProvider.METHOD_GET_ALL,
+                null,
+                null);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
 
     private static void syncPrefsToNative() {
         if (!sNativeLoaded) return;
         try {
-            if (sXPrefs == null) {
-                sXPrefs = new XSharedPreferences(EngineConfigSchema.MODULE_PKG, EngineConfigSchema.PREFS_NAME);
+            int[] values = null;
+            String userPresetsJson = "";
+            String activePresetId = "";
+            String langMode = GuiLang.MODE_AUTO;
+            float fcSpeed = 35.0f;
+            boolean hasFcSpeed = false;
+            long guiTs = 0L;
+            int racers = 0, laps = 0, elimMs = 0, knockdown = 0, traffic = 0;
+
+            // 1. Prefer live ContentProvider bridge (always freshest, reflects both App & Overlay edits)
+            Bundle b = queryBridgeGetAll();
+            if (b != null) {
+                values = b.getIntArray(ConfigBridgeProvider.KEY_ENGINE_VALS);
+                userPresetsJson = b.getString(ConfigBridgeProvider.KEY_USER_PRESETS, "");
+                activePresetId = b.getString(ConfigBridgeProvider.KEY_ACTIVE_PRESET_ID, "");
+                langMode = b.getString(ConfigBridgeProvider.KEY_UI_LANG, GuiLang.MODE_AUTO);
+                if (b.containsKey(ConfigBridgeProvider.KEY_FREECAM_SPEED)) {
+                    fcSpeed = b.getFloat(ConfigBridgeProvider.KEY_FREECAM_SPEED, 35.0f);
+                    hasFcSpeed = true;
+                }
+                guiTs = b.getLong(ConfigBridgeProvider.KEY_RACE_TS, 0L);
+                racers = b.getInt(ConfigBridgeProvider.KEY_RACE_RACERS, 0);
+                laps = b.getInt(ConfigBridgeProvider.KEY_RACE_LAPS, 0);
+                elimMs = b.getInt(ConfigBridgeProvider.KEY_RACE_ELIM_MS, 0);
+                knockdown = b.getInt(ConfigBridgeProvider.KEY_RACE_KD, 0);
+                traffic = b.getInt(ConfigBridgeProvider.KEY_RACE_TRAFFIC, 0);
             }
-            sXPrefs.reload();
-            File f = sXPrefs.getFile();
-            if (f != null && !f.canRead()) {
-                return;
+
+            // 2. Fallback to XSharedPreferences (e.g. early handleLoadPackage before Activity exists)
+            if (values == null || values.length < EngineConfigSchema.ENGINE_PARAM_COUNT) {
+                if (sXPrefs == null) {
+                    sXPrefs = new XSharedPreferences(EngineConfigSchema.MODULE_PKG, EngineConfigSchema.PREFS_NAME);
+                }
+                sXPrefs.reload();
+                File f = sXPrefs.getFile();
+                if (f != null && !f.canRead()) {
+                    return;
+                }
+                if (sXPrefs.getAll() == null || sXPrefs.getAll().isEmpty()) {
+                    return;
+                }
+                values = EngineConfigSchema.readEngineArray(sXPrefs);
+                userPresetsJson = sXPrefs.getString(UserPresetStore.KEY_USER_PRESETS, "");
+                activePresetId = sXPrefs.getString(UserPresetStore.KEY_ACTIVE_PRESET_ID, "");
+                langMode = GuiLang.readMode(sXPrefs);
+                if (sXPrefs.contains(EngineConfigSchema.KEY_FREECAM_SPEED)) {
+                    fcSpeed = sXPrefs.getFloat(EngineConfigSchema.KEY_FREECAM_SPEED, 35.0f);
+                    hasFcSpeed = true;
+                }
+                guiTs = sXPrefs.getLong(EngineConfigSchema.KEY_RACE_TS, 0L);
+                racers = sXPrefs.getInt(EngineConfigSchema.KEY_RACE_RACERS, 0);
+                laps = sXPrefs.getInt(EngineConfigSchema.KEY_RACE_LAPS, 0);
+                elimMs = sXPrefs.getInt(EngineConfigSchema.KEY_RACE_ELIM_MS, 0);
+                knockdown = sXPrefs.getInt(EngineConfigSchema.KEY_RACE_KD, 0);
+                traffic = sXPrefs.getInt(EngineConfigSchema.KEY_RACE_TRAFFIC, 0);
             }
-            if (sXPrefs.getAll() == null || sXPrefs.getAll().isEmpty()) {
-                return;
-            }
-            int[] values = EngineConfigSchema.readEngineArray(sXPrefs);
+
             nativeApplyEngineConfig(values);
 
-            long guiTs = sXPrefs.getLong(EngineConfigSchema.KEY_RACE_TS, 0L);
+            InGameOverlay ov = InGameOverlay.get();
+            ov.setLanguageEnglish(GuiLang.isEnglish(langMode));
+            if (hasFcSpeed) {
+                setFreeCamSpeedFromOverlay(fcSpeed);
+                ov.syncFreeCamSpeed(fcSpeed);
+            }
+            ov.syncPresets(userPresetsJson, activePresetId);
+            ov.syncEngineVals(values);
+
+            boolean overlayOn = (values.length > 68 && values[68] != 0);
+            sOverlayEnabled = overlayOn;
+            ov.setEnabled(sCurrentActivity.get(), overlayOn);
+
             if (guiTs > 0L) {
-                int racers    = sXPrefs.getInt(EngineConfigSchema.KEY_RACE_RACERS, 0);
-                int laps      = sXPrefs.getInt(EngineConfigSchema.KEY_RACE_LAPS, 0);
-                int elimMs    = sXPrefs.getInt(EngineConfigSchema.KEY_RACE_ELIM_MS, 0);
-                int knockdown = sXPrefs.getInt(EngineConfigSchema.KEY_RACE_KD, 0);
-                int traffic   = sXPrefs.getInt(EngineConfigSchema.KEY_RACE_TRAFFIC, 0);
                 nativeApplyRaceConfig(guiTs, racers, laps, elimMs, knockdown, traffic);
             }
         } catch (Throwable t) {
@@ -86,38 +333,60 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
         }
     }
 
-    private static final class ForceKillReceiver extends BroadcastReceiver {
+    private static final class GameControlReceiver extends BroadcastReceiver {
         @Override
         public void onReceive(Context context, Intent intent) {
-            Log.i(TAG, "Received ACTION_FORCE_KILL from module GUI -> terminating game process immediately");
-            Activity act = sCurrentActivity.get();
-            if (act != null) {
-                try {
-                    act.finishAndRemoveTask();
-                } catch (Throwable ignored) {}
+            if (intent == null || intent.getAction() == null) return;
+            String action = intent.getAction();
+            if (EngineConfigSchema.ACTION_FORCE_KILL.equals(action)) {
+                Log.i(TAG, "Received ACTION_FORCE_KILL from module GUI -> terminating game process immediately");
+                Activity act = sCurrentActivity.get();
+                if (act != null) {
+                    try {
+                        act.finishAndRemoveTask();
+                    } catch (Throwable ignored) {}
+                }
+                Process.killProcess(Process.myPid());
+                Runtime.getRuntime().halt(0);
+            } else if (EngineConfigSchema.ACTION_TIME_FREEZE.equals(action)) {
+                boolean frozen = intent.getBooleanExtra("frozen", false);
+                Log.i(TAG, "Received ACTION_TIME_FREEZE -> frozen=" + frozen);
+                if (sNativeLoaded) {
+                    try { nativeSetTimeFrozen(frozen); } catch (Throwable ignored) {}
+                }
+                InGameOverlay.get().syncTimeFrozenFromExternal(frozen);
+            } else if (EngineConfigSchema.ACTION_OVERLAY_STATE.equals(action)) {
+                boolean enabled = intent.getBooleanExtra("enabled", false);
+                Log.i(TAG, "Received ACTION_OVERLAY_STATE -> enabled=" + enabled);
+                sOverlayEnabled = enabled;
+                InGameOverlay.get().setEnabled(sCurrentActivity.get(), enabled);
+            } else if (EngineConfigSchema.ACTION_LIVE_SYNC.equals(action)) {
+                refreshOverlayFromBridgeAsync();
             }
-            Process.killProcess(Process.myPid());
-            Runtime.getRuntime().halt(0);
         }
     }
 
-    private static void ensureKillReceiver(Activity act) {
-        if (sKillReceiverRegistered || act == null) return;
-        sKillReceiverRegistered = true;
+    private static void ensureControlReceivers(Activity act) {
+        if (sReceiversRegistered || act == null) return;
+        sReceiversRegistered = true;
         try {
             Context appCtx = act.getApplicationContext();
             if (appCtx == null) appCtx = act;
-            IntentFilter filter = new IntentFilter(EngineConfigSchema.ACTION_FORCE_KILL);
-            ForceKillReceiver receiver = new ForceKillReceiver();
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(EngineConfigSchema.ACTION_FORCE_KILL);
+            filter.addAction(EngineConfigSchema.ACTION_TIME_FREEZE);
+            filter.addAction(EngineConfigSchema.ACTION_OVERLAY_STATE);
+            filter.addAction(EngineConfigSchema.ACTION_LIVE_SYNC);
+            GameControlReceiver receiver = new GameControlReceiver();
             if (Build.VERSION.SDK_INT >= 33) {
                 appCtx.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
             } else {
                 appCtx.registerReceiver(receiver, filter);
             }
-            Log.i(TAG, "Registered ACTION_FORCE_KILL receiver in game process");
+            Log.i(TAG, "Registered live game control receivers in game process");
         } catch (Throwable t) {
-            sKillReceiverRegistered = false;
-            Log.w(TAG, "Failed to register kill receiver: " + t.getMessage());
+            sReceiversRegistered = false;
+            Log.w(TAG, "Failed to register control receivers: " + t.getMessage());
         }
     }
 
@@ -137,7 +406,7 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
             Activity act = (Activity) param.thisObject;
             if (act != null && !act.isFinishing() && !act.isDestroyed()) {
                 sCurrentActivity = new WeakReference<>(act);
-                ensureKillReceiver(act);
+                ensureControlReceivers(act);
                 File ext = act.getExternalFilesDir(null);
                 if (ext != null) {
                     String path = ext.getAbsolutePath();
@@ -149,6 +418,7 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
                     }
                 }
                 syncPrefsToNative();
+                InGameOverlay.get().onActivityResumed(act);
             }
         }
     }
@@ -168,6 +438,7 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
         @Override
         protected void beforeHookedMethod(MethodHookParam param) {
             Activity act = (Activity) param.thisObject;
+            InGameOverlay.get().onActivityDestroyed(act);
             Activity cur = sCurrentActivity.get();
             if (act != null && act == cur) {
                 dismissActiveDialog();
@@ -180,7 +451,9 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
         @Override
         protected void afterHookedMethod(MethodHookParam param) {
             if (param.thisObject instanceof Activity) {
-                ensureKillReceiver((Activity) param.thisObject);
+                Activity act = (Activity) param.thisObject;
+                sCurrentActivity = new WeakReference<>(act);
+                ensureControlReceivers(act);
             }
             if (!sEngineHooked && param.thisObject != null) {
                 String cls = param.thisObject.getClass().getName();
@@ -198,8 +471,7 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
         }
     }
 
-    // Intercept Android hardware/gesture Back while native Race Tweaks popup is visible
-    // (only when our Android numeric dialog is NOT showing).
+    // Intercept Android hardware/gesture Back while Free Cam / Floating Panel / native popup is open
     private static final class DispatchKeyEventHook extends XC_MethodHook {
         @Override
         protected void beforeHookedMethod(MethodHookParam param) {
@@ -209,6 +481,12 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
             AlertDialog dlg = sActiveDialog.get();
             if (dlg != null && dlg.isShowing()) return;
             try {
+                if (ev.getAction() == KeyEvent.ACTION_UP) {
+                    if (InGameOverlay.get().handleBackKey()) {
+                        param.setResult(Boolean.TRUE);
+                        return;
+                    }
+                }
                 if (nativeIsPopupOpen()) {
                     if (ev.getAction() == KeyEvent.ACTION_UP) {
                         nativeRequestClosePopup();
