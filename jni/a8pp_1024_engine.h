@@ -175,7 +175,7 @@ static constexpr uint64_t OFF_GLOBAL_RENDERER_PP       = 0x028c1cd0; // Renderer
 static constexpr uint64_t OFF_GLOBAL_GAMELEVEL         = 0x028e32a8; // GameLevel* (+0x630 = roadReflection)
 static constexpr uint64_t OFF_GLOBAL_GFX_SETTINGS      = 0x028e32c0; // GraphicsSettings*
 static constexpr uint64_t OFF_GLOBAL_GARAGE_SCENE      = 0x028e7140; // GarageScene* (non-null in menu/garage, null in-race)
-static constexpr uint64_t OFF_RACESETUP_SP_VT          = 0x027de5a0; // RaceSetupSP vtable (+0x28 = 0x00aff544 Release/Shutdown)
+static constexpr uint64_t OFF_RACESETUP_SP_VT          = 0x027de578; // RaceSetupSP primary vtable (+0x50 = 0x00aff544 Release/Shutdown)
 static constexpr uint64_t VT_ENTITY_GET_POS            = 0x0a0;
 static constexpr uint64_t VT_RACER_IS_WRECKED          = 0x4d8;
 
@@ -8673,8 +8673,8 @@ static EngineHookStatus install_all(uintptr_t base) {
                                          (void*)hook_CarVisSetDecal, (void**)&orig_CarVisSetDecal);
     st.shutdown  = a8hook::install_hook((void*)(base + OFF_RACESETUP_SHUTDOWN),
                                         (void*)hook_Shutdown, (void**)&orig_Shutdown);
-    if (*(uintptr_t*)(base + OFF_RACESETUP_SP_VT + 0x28) == base + 0x00aff544) {
-        a8hook::patch_vtable_slot(base + OFF_RACESETUP_SP_VT, 0x28,
+    if (*(uintptr_t*)(base + OFF_RACESETUP_SP_VT + 0x50) == base + 0x00aff544) {
+        a8hook::patch_vtable_slot(base + OFF_RACESETUP_SP_VT, 0x50,
                                   (void*)hook_RaceSetupRelease, (void**)&orig_RaceSetupRelease);
     }
     st.remRacer  = a8hook::install_hook((void*)(base + OFF_GAMEMODE_REMOVE_RACER),

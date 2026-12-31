@@ -47,7 +47,13 @@ static constexpr uintptr_t OFF_BULLET_RB_VT          = 0x028779c0; // BulletRigi
 static constexpr uint64_t  OFF_RTTI_VEHICLE_ENTITY   = 0x028e36d8; // RTTI type_info for VehicleEntity
 static constexpr uint64_t  OFF_GLOBAL_GAMELEVEL      = 0x028e32a8; // GameLevel*
 static constexpr uint64_t  OFF_GLOBAL_GARAGE_SCENE   = 0x028e7140; // GarageScene* (non-null in menu/garage)
-static constexpr uintptr_t OFF_RACESETUP_SP_VT       = 0x027de5a0; // RaceSetupSP primary vtable
+// Verified from RaceSetupSP ctor (0x00aff410 -> 0x027de568+0x10) and RaceSetupMP ctors (0x01167e98, 0x01167ee8):
+// RaceSetupBase vtable layout: +0x00 dtor, +0x08 deleting dtor (NEVER call as Cast!),
+// +0x28 IsA(rtti), +0x30 Cast(rtti), +0x38 GetClassName(), +0x40 GetTypeId(), +0xa0 GetGameMode (0x00afdf54).
+static constexpr uintptr_t OFF_RACESETUP_SP_VT       = 0x027de578; // RaceSetupSP primary vtable
+static constexpr uintptr_t OFF_RACESETUP_MP_VT1      = 0x028467b8; // RaceSetupMP primary vtable #1
+static constexpr uintptr_t OFF_RACESETUP_MP_VT2      = 0x028468f8; // RaceSetupMP primary vtable #2
+static constexpr uintptr_t OFF_RACESETUP_GET_GM_FN   = 0x00afdf54; // RaceSetupBase::GetGameMode (vtable +0xa0)
 static constexpr uint64_t  OFF_RTTI_RACESETUP_SP     = 0x028e76d8; // RTTI type_info for RaceSetupSP
 static constexpr uint64_t  OFF_RTTI_RACESETUP_MP     = 0x028f2c38; // RTTI type_info for RaceSetupMPBase
 
@@ -187,9 +193,14 @@ static inline bool is_race_setup_sp(void* race_setup) {
     if (!race_setup || !g_base) return false;
     uintptr_t vt = *(uintptr_t*)race_setup;
     if (vt == (g_base + OFF_RACESETUP_SP_VT)) return true;
+    if (vt == (g_base + OFF_RACESETUP_MP_VT1) || vt == (g_base + OFF_RACESETUP_MP_VT2)) return false;
     void** vtbl = (void**)vt;
-    if (!vtbl || !vtbl[0x08 / 8]) return false;
-    auto fnCast = (void*(*)(void*, void*))vtbl[0x08 / 8];
+    if (!vtbl) return false;
+    // Guard against non-RaceSetup objects: verify shared RaceSetupBase::GetGameMode at +0xa0
+    // before calling RTTI Cast at +0x30 (note: +0x08 is the deleting destructor!).
+    if (vtbl[0xa0 / 8] != (void*)(g_base + OFF_RACESETUP_GET_GM_FN)) return false;
+    auto fnCast = (void*(*)(void*, void*))vtbl[0x30 / 8];
+    if (!fnCast) return false;
     if (fnCast(race_setup, (void*)(g_base + OFF_RTTI_RACESETUP_MP)) != nullptr) return false;
     return fnCast(race_setup, (void*)(g_base + OFF_RTTI_RACESETUP_SP)) != nullptr;
 }
