@@ -16,7 +16,7 @@ public final class EngineConfigSchema {
     public static final String GAME_ENGINE_CFG      = GAME_CFG_DIR + "/a8pp_engine.cfg";
     public static final String GAME_PRESETS_SYNC    = GAME_CFG_DIR + "/a8pp_presets_overlay.json";
 
-    public static final int ENGINE_PARAM_COUNT = 79;
+    public static final int ENGINE_PARAM_COUNT = 80;
 
     // Quick Race preference keys (synced with a8pp_racetweaks.cfg)
     public static final String KEY_RACE_RACERS     = "race_racers";
@@ -428,6 +428,10 @@ public final class EngineConfigSchema {
             "GPU 实例化最小生效距离", "参赛车距当前镜头达到此距离才可批量绘制。竞速、电影和自由视角均实时生效。设为 0 仍保留物理车、近景高模和渐隐车的原生绘制。", "米",
             "Minimum Instancing Distance", "Minimum racer distance from the active camera. Applies live in race, cinema and free camera. At 0 m, physics cars, high-detail models and fading cars still use native drawing.", "m",
             false, 60, 0, 500, 5, true, false),
+        new ParamDef(79, CAT_ADVANCED, "range_ring_player_center",
+            "指示圈以玩家车辆为中心", "开启后，调节距离参数时 3D 范围指示球固定以玩家车辆为中心（自由视角高空俯瞰更直观）；关闭则按各参数实际生效基准点显示（自由视角下多数以镜头为中心）", "",
+            "Center Range Sphere on Player", "When enabled, 3D distance preview spheres stay centered on the player vehicle even in Free Cam or Cinema Mode; when off, uses each parameter's live reference point (camera-centered in Free Cam)", "",
+            true, 1, 0, 1, 1),
 
         // Group 7: Cheats, Overlay, Cutscene Skip, Autopilot & Cinema Mode (58..71)
         new ParamDef(68, CAT_UTILITY, "floating_overlay_enabled",

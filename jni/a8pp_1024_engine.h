@@ -18,6 +18,7 @@
 #include "a8pp_config.h"
 #include "a8pp_mt.h"
 #include "a8pp_instancing.h"
+#include "a8pp_range_preview.h"
 
 #define ENG_DIAG(...) a8diag::log("A8PP_1024", __VA_ARGS__)
 #define ENG_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "A8PP_1024", __VA_ARGS__)
@@ -2343,6 +2344,7 @@ static void reset_race_state(bool restart = false) {
     reset_traffic_state();
     a8audit::reset_gt();
     a8car::reset();
+    a8range::clear();
     a8hud::reset_markers();
     g_focused_racer = nullptr;
     if (!restart) {
@@ -5825,6 +5827,23 @@ static uint32_t hook_ScenePassCull(void* scene, void* obj) {
     return orig_ScenePassCull ? orig_ScenePassCull(scene, obj) : 0u;
 }
 
+static void* g_range_render_level = nullptr;
+static void* g_range_main_cam     = nullptr;
+static bool  g_range_pass_armed   = false;
+struct ScopedRangeRenderLevel {
+    void* prev;
+    explicit ScopedRangeRenderLevel(void* lvl) : prev(g_range_render_level) {
+        g_range_render_level = lvl;
+        g_range_pass_armed   = false;
+        g_range_main_cam     = nullptr;
+    }
+    ~ScopedRangeRenderLevel() {
+        g_range_pass_armed   = false;
+        g_range_main_cam     = nullptr;
+        g_range_render_level = prev;
+    }
+};
+
 static void hook_SceneRenderPass(void* scene, uint32_t passId) {
     int32_t prev_pass  = g_cur_render_pass;
     void*   prev_scene = g_rp_active_scene;
@@ -5840,7 +5859,15 @@ static void hook_SceneRenderPass(void* scene, uint32_t passId) {
     a8fc::set_render_pass((int32_t)passId);
     uint64_t t0 = g_render_level ? mono_us() : 0;
     if (orig_SceneRenderPass) orig_SceneRenderPass(scene, passId);
-    if (!passId) a8car::main_scene();
+    if (!passId) {
+        a8car::main_scene();
+        if (g_range_render_level && scene == *(void**)((char*)g_range_render_level + 0xa8)) {
+            void* cam = *(void**)((char*)scene + 0x328);
+            if (!cam) cam = *(void**)((char*)g_range_render_level + 0xb0);
+            g_range_main_cam   = cam;
+            g_range_pass_armed = (cam != nullptr);
+        }
+    }
     if (t0) g_prof_rpass_us += mono_us() - t0;
     --g_rp_depth;
     g_rp_cull_ready   = prev_ready;
@@ -6157,6 +6184,44 @@ static void hook_RendererFlush(void* rend) {
     uint64_t t0 = g_render_level ? mono_us() : 0;
     a8car::FlushScope sample(rend);
     if (orig_RendererFlush) orig_RendererFlush(rend);
+    if (g_range_pass_armed) {
+        g_range_pass_armed = false;
+        if (a8range::is_active() && g_range_main_cam && g_range_render_level) {
+            const char* cam = (const char*)g_range_main_cam;
+            a8range::FrameContext rfc{};
+            memcpy(rfc.vp, cam + 0x13c, sizeof(rfc.vp));
+            const Vec3f* cp = (const Vec3f*)(cam + 0x20);
+            const Vec3f* cf = (const Vec3f*)(cam + 0x40);
+            if (valid_pos(cp)) {
+                rfc.cam_pos = { cp->x, cp->y, cp->z };
+                if (valid_pos(cf)) {
+                    rfc.cam_fwd = { cf->x, cf->y, cf->z };
+                    rfc.has_cam_fwd = true;
+                }
+                void* foc = get_focused_racer();
+                const Vec3f* pp = entity_get_pos(foc ? foc : g_player_racer);
+                if (valid_pos(pp)) {
+                    rfc.player_pos = { pp->x, pp->y, pp->z };
+                    rfc.has_player_pos = true;
+                } else if (g_fade_ref_valid) {
+                    rfc.player_pos = { g_fade_ref_pos.x, g_fade_ref_pos.y, g_fade_ref_pos.z };
+                    rfc.has_player_pos = true;
+                }
+                a8fc::Vec3 fcp{};
+                if (a8fc::get_freecam_pos(&fcp)) {
+                    rfc.freecam_on  = true;
+                    rfc.freecam_pos = { fcp.x, fcp.y, fcp.z };
+                }
+                rfc.fade_has_dir     = g_fade_ref_has_dir;
+                rfc.fade_dir         = { g_fade_ref_dir.x, g_fade_ref_dir.y, g_fade_ref_dir.z };
+                rfc.fade_lead_m      = g_fade_lead_m;
+                rfc.fade_cam_back_m  = g_fade_cam_back_m;
+                rfc.fade_speed_scale = g_fade_speed_scale;
+                rfc.ec               = g_frame_ecfg;
+                a8range::render(rfc);
+            }
+        }
+    }
     if (t0) g_prof_rflush_us += mono_us() - t0;
 }
 static void (*orig_UpdVis)(void*) = nullptr;
@@ -6330,6 +6395,7 @@ static void hook_GameLevelUpdate(void* level, uint32_t dt_us) {
         // without calling GameLevel::Render — NEVER throttle it! Also clean up any
         // leftover post-race state if we returned to the menu without Shutdown firing.
         a8fc::set_in_race_scene(false);
+        a8range::clear();
         if (a8cheat::is_singleplayer_allowed()) {
             a8cheat::reset(false);
         }
@@ -6587,6 +6653,7 @@ static void hook_GameLevelRender(void* level) {
     refresh_game_settings();
     if (!level || g_in_restart || level != *(void**)(g_base + OFF_GLOBAL_GAMELEVEL))
         return orig_GameLevelRender(level);
+    ScopedRangeRenderLevel range_lvl_guard(level);
     a8fc::restore_if_requested(level);
     auto* gfx = *(uint8_t**)(g_base + OFF_GLOBAL_GFX_SETTINGS);
     auto* scene = (uint8_t*)level;

@@ -671,6 +671,11 @@ Java_com_a8pp_racetweaks_RaceTweaksHook_nativeSetFreeCamSpeed(JNIEnv*, jclass, j
 }
 
 JNIEXPORT void JNICALL
+Java_com_a8pp_racetweaks_RaceTweaksHook_nativeSetRangePreview(JNIEnv*, jclass, jint paramIndex, jboolean dragging) {
+    a8range::set_preview((int)paramIndex, dragging == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
 Java_com_a8pp_racetweaks_RaceTweaksHook_nativeSetUiLang(JNIEnv*, jclass, jboolean isEn) {
     a8ui::set_ui_lang(isEn == JNI_TRUE);
 }

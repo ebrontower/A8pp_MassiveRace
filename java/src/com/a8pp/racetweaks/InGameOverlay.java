@@ -20,6 +20,9 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
@@ -92,6 +95,8 @@ public final class InGameOverlay {
     private TextView mPanelFreezeBtn;
     private TextView mPanelFreeCamBtn;
     private TextView mPanelCinemaBtn;
+    private TextView mRangeBadge;
+    private final Runnable mHideRangeBadgeTask = new HideRangeBadgeTask(this);
     private final List<TextView> mTabViews = new ArrayList<>();
 
     // Free Cam minimal HUD views (NO prose / hint labels!)
@@ -887,6 +892,14 @@ public final class InGameOverlay {
         @Override public void run() { ov.setPanelOpenInternal(false); }
     }
 
+    private static final class HideRangeBadgeTask implements Runnable {
+        private final InGameOverlay ov;
+        HideRangeBadgeTask(InGameOverlay ov) { this.ov = ov; }
+        @Override public void run() {
+            if (ov.mRangeBadge != null) ov.mRangeBadge.setVisibility(View.GONE);
+        }
+    }
+
     private static final class BallLongPressTask implements Runnable {
         private final BallTouchListener owner;
         private final View targetView;
@@ -1038,13 +1051,19 @@ public final class InGameOverlay {
             if (def.index == 2 && ov.mVals[0] < val) ov.mVals[0] = val;
             if (def.index == 12 && ov.mVals[13] < val + 15) ov.mVals[13] = Math.min(500, val + 15);
             if (def.index == 13 && ov.mVals[12] > val - 15) ov.mVals[12] = Math.max(30, val - 15);
+            if (def.index == 18 && ov.mVals[20] < val) ov.mVals[20] = val;
+            if (def.index == 20 && val < ov.mVals[18]) val = ov.mVals[18];
             ov.mVals[def.index] = val;
             pill.setText(EngineConfigSchema.formatParamValue(def, val, ov.mVals, ov.mIsEn));
             ov.pushValsLive(false);
+            if (isDistanceParam(def.index)) ov.notifyRangePreview(def, true);
         }
-        @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+        @Override public void onStartTrackingTouch(SeekBar seekBar) {
+            if (isDistanceParam(def.index)) ov.notifyRangePreview(def, true);
+        }
         @Override public void onStopTrackingTouch(SeekBar seekBar) {
             ov.pushValsLive(true);
+            if (isDistanceParam(def.index)) ov.notifyRangePreview(def, false);
         }
     }
 
@@ -1369,6 +1388,21 @@ public final class InGameOverlay {
         buildControlPanel(act);
         mRootLayer.addView(mPanel);
 
+        // 2b. Compact Range-Ring Legend Pill (shown only while adjusting distance sliders in-race)
+        mRangeBadge = new TextView(act);
+        mRangeBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        mRangeBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        mRangeBadge.setTextColor(COL_TEXT_PRI);
+        mRangeBadge.setPadding(dp(10), dp(5), dp(10), dp(5));
+        mRangeBadge.setVisibility(View.GONE);
+        if (Build.VERSION.SDK_INT >= 21) mRangeBadge.setElevation(dp(6));
+        FrameLayout.LayoutParams rbLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rbLp.gravity = Gravity.TOP | Gravity.START;
+        rbLp.leftMargin = dp(66);
+        rbLp.topMargin = dp(12);
+        mRootLayer.addView(mRangeBadge, rbLp);
+
         // 3. Draggable Floating Ball (always topmost so long-press stealth works everywhere!)
         buildFloatingBall(act);
         mRootLayer.addView(mBall);
@@ -1378,6 +1412,7 @@ public final class InGameOverlay {
     }
 
     private void detachInternal() {
+        clearRangePreview();
         if (mRootLayer != null) {
             try {
                 ViewGroup p = (ViewGroup) mRootLayer.getParent();
@@ -1391,6 +1426,7 @@ public final class InGameOverlay {
         mPanelFreezeBtn = null;
         mPanelFreeCamBtn = null;
         mPanelCinemaBtn = null;
+        mRangeBadge = null;
         mFreeCamLayer = null;
         mTouchLayer = null;
         mFcVertBox = null;
@@ -2083,9 +2119,119 @@ public final class InGameOverlay {
         if (def.index == 12 && mVals[13] < val + 15) mVals[13] = Math.min(500, val + 15);
         if (def.index == 13 && mVals[12] > val - 15) mVals[12] = Math.max(30, val - 15);
         if (def.index == 18 && mVals[20] < val) mVals[20] = val;
+        if (def.index == 20 && val < mVals[18]) val = mVals[18];
         mVals[def.index] = val;
         pushValsLive(true);
+        if (isDistanceParam(def.index)) notifyRangePreview(def, false);
         rebuildCategoryRows();
+    }
+
+    private static boolean isDistanceParam(int idx) {
+        switch (idx) {
+            case 3: case 4: case 5: case 12: case 13: case 14:
+            case 18: case 20: case 21: case 39: case 46: case 57: case 76:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static int getRangePrimaryColor(int idx) {
+        switch (idx) {
+            case 3:  return 0xFF00E5FF;
+            case 5:  return 0xFF38BDF8;
+            case 4:  return 0xFFFF4D6D;
+            case 57: return 0xFFFFB703;
+            case 46: return 0xFFA855F7;
+            case 12: return 0xFF22C55E;
+            case 13: return 0xFFFB923C;
+            case 14: return 0xFFF43F5E;
+            case 18: return 0xFF84CC16;
+            case 20: return 0xFFFACC15;
+            case 21: return 0xFF14B8A6;
+            case 39: return 0xFFF59E0B;
+            case 76: return 0xFFE879F9;
+            default: return COL_CYAN;
+        }
+    }
+
+    private void clearRangePreview() {
+        sMain.removeCallbacks(mHideRangeBadgeTask);
+        if (mRangeBadge != null) mRangeBadge.setVisibility(View.GONE);
+        RaceTweaksHook.setRangePreviewFromOverlay(-1, false);
+    }
+
+    private void notifyRangePreview(EngineConfigSchema.ParamDef def, boolean dragging) {
+        if (def == null || !isDistanceParam(def.index) || mStealthHidden) return;
+        RaceTweaksHook.setRangePreviewFromOverlay(def.index, dragging);
+        if (mRangeBadge == null || !RaceTweaksHook.isInRaceNative()) return;
+        int pCol = getRangePrimaryColor(def.index);
+        SpannableStringBuilder sb = new SpannableStringBuilder();
+        int s0 = sb.length();
+        sb.append("\u25CF ");
+        sb.setSpan(new ForegroundColorSpan(pCol), s0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.append(def.getTitle(mIsEn)).append(" ");
+        sb.append(EngineConfigSchema.formatParamValue(def, mVals[def.index], mVals, mIsEn));
+        String compLabel = null;
+        int compCol = COL_TEXT_SEC;
+        switch (def.index) {
+            case 3:
+                if (mVals[5] > 0 && mVals[5] != mVals[3]) { compLabel = tr("轨道最远 ", "Rail Max ") + mVals[5] + "m"; compCol = 0xFF38BDF8; }
+                break;
+            case 5:
+                if (mVals[5] > 0 && mVals[3] > 0 && mVals[5] != mVals[3]) { compLabel = tr("渲染视距 ", "Horizon ") + mVals[3] + "m"; compCol = 0xFF00E5FF; }
+                break;
+            case 4:
+                if (mVals[56] != 0 && mVals[57] > mVals[4]) { compLabel = tr("渐隐 ", "Fade ") + mVals[57] + "m"; compCol = 0xFFFFB703; }
+                break;
+            case 57:
+                if (mVals[4] > 0 && mVals[4] < mVals[57]) { compLabel = tr("隐形 ", "Min ") + mVals[4] + "m"; compCol = 0xFFFF4D6D; }
+                break;
+            case 46:
+                if (mVals[46] > 0) { compLabel = tr("3倍再降半 ", "3x Tier ") + (mVals[46] * 3) + "m"; compCol = 0xFFC084FC; }
+                break;
+            case 12:
+                compLabel = tr("退回 ", "Demote ") + Math.max(mVals[13], mVals[12] + 15) + "m"; compCol = 0xFFFB923C;
+                break;
+            case 13:
+            case 14:
+                compLabel = tr("唤醒 ", "Wake ") + mVals[12] + "m"; compCol = 0xFF22C55E;
+                break;
+            case 18:
+                if (mVals[20] > mVals[18]) { compLabel = "LOD2 " + mVals[20] + "m"; compCol = 0xFFFACC15; }
+                break;
+            case 20:
+                if (mVals[18] > 0 && mVals[18] < mVals[20]) { compLabel = "LOD1 " + mVals[18] + "m"; compCol = 0xFF84CC16; }
+                break;
+            case 39:
+                compLabel = tr("休眠 ", "Sleep ") + (mVals[39] + 17) + "m"; compCol = 0xFFFB923C;
+                break;
+            default:
+                break;
+        }
+        if (compLabel != null) {
+            sb.append("   ");
+            int cs = sb.length();
+            sb.append("\u25CB ").append(compLabel);
+            sb.setSpan(new ForegroundColorSpan(compCol), cs, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        boolean lockPlayer = (mVals.length > 79 && mVals[79] != 0);
+        boolean isPlayerCenter = lockPlayer || def.index == 39 || (!mFreeCamActive && def.index != 76);
+        boolean cinemaOn = (mVals.length > 71 && mVals[71] != 0);
+        if (mFreeCamActive || cinemaOn || def.index == 76) {
+            sb.append("  ");
+            int ts = sb.length();
+            sb.append(isPlayerCenter ? tr("[玩家中心]", "[Player]") : tr("[镜头中心]", "[Camera]"));
+            sb.setSpan(new ForegroundColorSpan(isPlayerCenter ? COL_TEXT_SEC : 0xFFD8B4FE),
+                       ts, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        mRangeBadge.setText(sb);
+        mRangeBadge.setBackground(roundRect(0xCC0B0F17, pCol, 1, 10));
+        mRangeBadge.setVisibility(View.VISIBLE);
+        sMain.removeCallbacks(mHideRangeBadgeTask);
+        if (!dragging) {
+            sMain.postDelayed(mHideRangeBadgeTask, 2300L);
+        }
     }
 
     private int getOverlayRaceFieldVal(int fieldId) {
@@ -2371,6 +2517,7 @@ public final class InGameOverlay {
     }
 
     private void performRestartGameInternal() {
+        clearRangePreview();
         mPanelOpen = false;
         mFreeCamActive = false;
         mTimeFrozen = false;
@@ -2384,6 +2531,7 @@ public final class InGameOverlay {
         mStealthHidden = !mStealthHidden;
         if (mStealthHidden) {
             mPanelOpen = false;
+            clearRangePreview();
         }
         applyVisibilityStates();
     }

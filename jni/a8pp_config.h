@@ -24,7 +24,7 @@ struct RaceTweaksConfig {
     int64_t gui_ts    = 0; // last applied GUI timestamp to avoid clobbering newer in-game edits
 };
 
-static constexpr int ENGINE_CFG_COUNT = 79;
+static constexpr int ENGINE_CFG_COUNT = 80;
 
 struct EngineConfig {
     // Group 1: Rendering & Visibility
@@ -135,6 +135,7 @@ struct EngineConfig {
     int32_t gpu_inst_min_dist_m      = 60; // [76] 0..500 (racers, all cameras)
     int32_t traffic_density_pct      = 100; // [77] 25..500 (% traffic spawn packing density; 100=default)
     int32_t ai_vehicle_type          = 0;   // [78] 0=All, 1=Cars Only, 2=Bikes Only
+    int32_t range_ring_player_center = 1;   // [79] 0=live active ref, 1=always center 3D range sphere on player
 };
 
 static pthread_mutex_t g_cfg_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -243,6 +244,7 @@ static void ecfg_sanitize(EngineConfig& e) {
     e.gpu_inst_min_dist_m      = clamp_range_i32(e.gpu_inst_min_dist_m, 0, 500);
     e.traffic_density_pct      = clamp_range_i32(e.traffic_density_pct, 25, 500);
     e.ai_vehicle_type          = clamp_range_i32(e.ai_vehicle_type, 0, 2);
+    e.range_ring_player_center = clamp_range_i32(e.range_ring_player_center, 0, 1);
 }
 
 static void cfg_set_dir(const char* dir) {
@@ -349,6 +351,7 @@ static void ecfg_apply_array(const int32_t* v, int count) {
     if (count > 76) g_ecfg.gpu_inst_min_dist_m      = v[76];
     if (count > 77) g_ecfg.traffic_density_pct      = v[77];
     if (count > 78) g_ecfg.ai_vehicle_type          = v[78];
+    if (count > 79) g_ecfg.range_ring_player_center = v[79];
     ecfg_sanitize(g_ecfg);
     EngineConfig s = g_ecfg;
     pthread_mutex_unlock(&g_cfg_mu);
@@ -453,6 +456,7 @@ static void ecfg_load() {
         else if (!strcmp(key, "gpu_inst_min_dist_m"))      g_ecfg.gpu_inst_min_dist_m = val;
         else if (!strcmp(key, "traffic_density_pct"))      g_ecfg.traffic_density_pct = val;
         else if (!strcmp(key, "ai_vehicle_type"))          g_ecfg.ai_vehicle_type = val;
+        else if (!strcmp(key, "range_ring_player_center")) g_ecfg.range_ring_player_center = val;
         else if (!strcmp(key, "no_ai_bikes"))              g_ecfg.ai_vehicle_type = (val != 0) ? 1 : 0;
     }
     fclose(f);
@@ -548,6 +552,7 @@ static void ecfg_save() {
     fprintf(f, "gpu_inst_min_dist_m=%d\n", e.gpu_inst_min_dist_m);
     fprintf(f, "traffic_density_pct=%d\n", e.traffic_density_pct);
     fprintf(f, "ai_vehicle_type=%d\n", e.ai_vehicle_type);
+    fprintf(f, "range_ring_player_center=%d\n", e.range_ring_player_center);
     fclose(f);
     pthread_mutex_unlock(&g_cfg_mu);
 }

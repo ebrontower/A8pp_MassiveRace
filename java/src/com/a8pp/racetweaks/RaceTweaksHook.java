@@ -77,6 +77,7 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
     private static native void nativeSetFreeCamMove(float fwd, float right, float up);
     private static native void nativeAddFreeCamLook(float dyaw, float dpitch);
     private static native void nativeSetFreeCamSpeed(float speedMps);
+    private static native void nativeSetRangePreview(int paramIndex, boolean dragging);
     private static native void nativeSetUiLang(boolean isEn);
     private static native boolean nativeIsInRace();
     private static native boolean nativeIsSinglePlayerAllowed();
@@ -441,6 +442,13 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
         if (!sNativeLoaded) return;
         try {
             nativeSetFreeCamSpeed(speedMps);
+        } catch (Throwable ignored) {}
+    }
+
+    static void setRangePreviewFromOverlay(int paramIndex, boolean dragging) {
+        if (!sNativeLoaded) return;
+        try {
+            nativeSetRangePreview(paramIndex, dragging);
         } catch (Throwable ignored) {}
     }
 
