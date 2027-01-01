@@ -18,8 +18,9 @@
 #define UI_LOGW(...) __android_log_print(ANDROID_LOG_WARN, "A8PP_UI", __VA_ARGS__)
 #define UI_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "A8PP_UI", __VA_ARGS__)
 
-// Implemented in a8pp_racetweaks.cpp (JNI bridge to RaceTweaksHook.showNumberPrompt)
+// Implemented in a8pp_racetweaks.cpp (JNI bridge to RaceTweaksHook)
 extern void jni_show_number_prompt(uint64_t session_id, int param_id, const char* title, int64_t cur_val, const char* hint);
+extern void jni_on_popup_config_changed(int32_t racers, int32_t laps, int32_t elim_ms, int32_t knockdown, int32_t traffic, int32_t no_ai_bikes);
 
 namespace a8ui {
 
@@ -353,28 +354,49 @@ static inline void connect_button_click(void* screen, void* btn, void (*cb)(void
 // Native A8 Quick Race Parameter Panel State
 // ============================================================================
 enum ParamId : int {
-    PARAM_RACERS    = 0,
-    PARAM_LAPS      = 1,
-    PARAM_ELIM_SEC  = 2,
-    PARAM_KNOCKDOWN = 3,
-    PARAM_TRAFFIC   = 4,
-    PARAM_COUNT     = 5
+    PARAM_RACERS      = 0,
+    PARAM_LAPS        = 1,
+    PARAM_ELIM_SEC    = 2,
+    PARAM_KNOCKDOWN   = 3,
+    PARAM_TRAFFIC     = 4,
+    PARAM_AI_VEH_TYPE = 5,
+    PARAM_COUNT       = 6
 };
 
-static const char* PARAM_LABELS[PARAM_COUNT] = {
+static const char* PARAM_LABELS_EN[PARAM_COUNT] = {
     "RACERS",
     "LAPS",
     "ELIM SEC",
     "KNOCKDOWN",
-    "TRAFFIC"
+    "TRAFFIC",
+    "AI VEHICLES"
 };
 
-static const char* PARAM_TITLES[PARAM_COUNT] = {
+static const char* PARAM_LABELS_ZH[PARAM_COUNT] = {
+    "参赛人数",
+    "比赛圈数",
+    "淘汰间隔",
+    "撞毁目标",
+    "交通车数",
+    "AI车型"
+};
+
+static const char* PARAM_TITLES_EN[PARAM_COUNT] = {
     "Racers Count (Unrestricted)",
     "Laps Count (Unrestricted)",
     "Elimination Interval (Sec, e.g. 0.333)",
     "Knockdown Target Limit",
-    "Traffic Flow (0 = Default)"
+    "Traffic Flow (0 = Default)",
+    "AI Vehicle Type"
+};
+
+static const char* PARAM_TITLES_ZH[PARAM_COUNT] = {
+    "参赛车手总数（无上限）",
+    "比赛圈数（无上限）",
+    "淘汰赛间隔时间（秒，如 0.333）",
+    "撞毁模式目标数",
+    "交通车总数（0 = 默认）",
+    "AI 使用车辆类型"
 };
 
 struct SelectGesture {
@@ -397,8 +419,13 @@ static void*     g_qr_root       = nullptr; // [screen + 0x268] screen_generic_e
 static void*     g_bottom_bar    = nullptr; // [screen + 0x418] bottom_bar
 static void*     g_select_btn    = nullptr; // [screen + 0x458] select_button
 static SharedPtr g_popup_sp{nullptr, nullptr};
-static void*     g_val_btns[PARAM_COUNT] = {};
-static volatile bool g_popup_visible = false;
+static void*     g_title_lbl             = nullptr;
+static void*     g_reset_btn             = nullptr;
+static void*     g_ok_btn                = nullptr;
+static void*     g_name_lbls[PARAM_COUNT] = {};
+static void*     g_val_btns[PARAM_COUNT]  = {};
+static volatile int32_t g_ui_is_en       = 0;
+static volatile bool g_popup_visible     = false;
 static volatile bool g_req_open      = false;
 static volatile bool g_req_close     = false;
 static uint64_t  g_session_id    = 0;
@@ -413,30 +440,56 @@ static int64_t monotonic_ms() {
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
 }
 
-static void format_param_val(int id, const RaceTweaksConfig& c, char* buf, size_t cap) {
+static int64_t wall_ms() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
+
+static inline void set_ui_lang(bool is_en) {
+    __atomic_store_n(&g_ui_is_en, is_en ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+static inline bool ui_is_en() {
+    return __atomic_load_n(&g_ui_is_en, __ATOMIC_ACQUIRE) != 0;
+}
+
+static void notify_java_cfg_sync() {
+    RaceTweaksConfig c = cfg_snapshot();
+    EngineConfig ec = ecfg_snapshot();
+    jni_on_popup_config_changed(c.racers, c.laps, c.elim_ms, c.knockdown, c.traffic, ec.ai_vehicle_type);
+}
+
+static void format_param_val(int id, const RaceTweaksConfig& c, const EngineConfig& ec, bool en, char* buf, size_t cap) {
+    const char* def_s = en ? "DEF" : "默认";
     switch (id) {
         case PARAM_RACERS:
-            if (c.racers <= 0) snprintf(buf, cap, "DEF");
+            if (c.racers <= 0) snprintf(buf, cap, "%s", def_s);
             else snprintf(buf, cap, "%d", c.racers);
             break;
         case PARAM_LAPS:
-            if (c.laps <= 0) snprintf(buf, cap, "DEF");
+            if (c.laps <= 0) snprintf(buf, cap, "%s", def_s);
             else snprintf(buf, cap, "%d", c.laps);
             break;
         case PARAM_ELIM_SEC:
-            if (c.elim_ms <= 0) snprintf(buf, cap, "DEF");
+            if (c.elim_ms <= 0) snprintf(buf, cap, "%s", def_s);
             else if (c.elim_ms % 1000 == 0) snprintf(buf, cap, "%ds", c.elim_ms / 1000);
             else if (c.elim_ms % 100 == 0) snprintf(buf, cap, "%d.%ds", c.elim_ms / 1000, (c.elim_ms % 1000) / 100);
             else if (c.elim_ms % 10 == 0) snprintf(buf, cap, "%d.%02ds", c.elim_ms / 1000, (c.elim_ms % 1000) / 10);
             else snprintf(buf, cap, "%d.%03ds", c.elim_ms / 1000, c.elim_ms % 1000);
             break;
         case PARAM_KNOCKDOWN:
-            if (c.knockdown <= 0) snprintf(buf, cap, "DEF");
+            if (c.knockdown <= 0) snprintf(buf, cap, "%s", def_s);
             else snprintf(buf, cap, "%d", c.knockdown);
             break;
         case PARAM_TRAFFIC:
-            if (c.traffic <= 0) snprintf(buf, cap, "DEF");
+            if (c.traffic <= 0) snprintf(buf, cap, "%s", def_s);
             else snprintf(buf, cap, "%d", c.traffic);
+            break;
+        case PARAM_AI_VEH_TYPE:
+            if (ec.ai_vehicle_type == 1) snprintf(buf, cap, "%s", en ? "CARS" : "仅汽车");
+            else if (ec.ai_vehicle_type == 2) snprintf(buf, cap, "%s", en ? "BIKES" : "仅摩托");
+            else snprintf(buf, cap, "%s", en ? "ALL" : "全部");
             break;
         default:
             snprintf(buf, cap, "-");
@@ -446,10 +499,18 @@ static void format_param_val(int id, const RaceTweaksConfig& c, char* buf, size_
 
 static void refresh_panel_labels() {
     RaceTweaksConfig c = cfg_snapshot();
+    EngineConfig ec = ecfg_snapshot();
+    bool en = ui_is_en();
+    if (g_title_lbl) label_set_text(g_title_lbl, en ? "MASSIVE RACE" : "赛事参数设置", 0);
+    if (g_reset_btn) label_set_text(g_reset_btn, en ? "RESET" : "重置", 0);
+    if (g_ok_btn)    label_set_text(g_ok_btn,    en ? "OK" : "确定", 0);
     char buf[64];
     for (int i = 0; i < PARAM_COUNT; ++i) {
+        if (g_name_lbls[i]) {
+            label_set_text(g_name_lbls[i], en ? PARAM_LABELS_EN[i] : PARAM_LABELS_ZH[i], 0);
+        }
         if (g_val_btns[i]) {
-            format_param_val(i, c, buf, sizeof(buf));
+            format_param_val(i, c, ec, en, buf, sizeof(buf));
             label_set_text(g_val_btns[i], buf, 0);
         }
     }
@@ -490,9 +551,13 @@ static void process_pending_number_input() {
         case PARAM_TRAFFIC:   g_cfg.traffic = v; break;
         default: break;
     }
+    int64_t now_ts = wall_ms();
+    if (now_ts <= g_cfg.gui_ts) now_ts = g_cfg.gui_ts + 1;
+    g_cfg.gui_ts = now_ts;
     pthread_mutex_unlock(&g_cfg_mu);
     cfg_save();
     refresh_panel_labels();
+    notify_java_cfg_sync();
     UI_LOGI("Applied keyboard input param=%d -> %d", pn.param_id, v);
 }
 
@@ -567,11 +632,25 @@ static void cb_close_popup(void*) {
 }
 
 static void cb_reset_all(void*) {
-    cfg_reset();
+    pthread_mutex_lock(&g_cfg_mu);
+    g_cfg.racers = 0;
+    g_cfg.laps = 0;
+    g_cfg.elim_ms = 0;
+    g_cfg.knockdown = 0;
+    g_cfg.traffic = 0;
+    int64_t now_ts = wall_ms();
+    if (now_ts <= g_cfg.gui_ts) now_ts = g_cfg.gui_ts + 1;
+    g_cfg.gui_ts = now_ts;
+    g_ecfg.ai_vehicle_type = 0;
+    pthread_mutex_unlock(&g_cfg_mu);
+    cfg_save();
+    ecfg_save();
     refresh_panel_labels();
+    notify_java_cfg_sync();
 }
 
 static void step_param(int id, int dir) {
+    bool touched_engine = false;
     pthread_mutex_lock(&g_cfg_mu);
     switch (id) {
         case PARAM_RACERS:
@@ -589,10 +668,21 @@ static void step_param(int id, int dir) {
         case PARAM_TRAFFIC:
             g_cfg.traffic = step_preset(g_cfg.traffic, PRESET_TRAFFIC, sizeof(PRESET_TRAFFIC)/4, dir);
             break;
+        case PARAM_AI_VEH_TYPE:
+            g_ecfg.ai_vehicle_type = (g_ecfg.ai_vehicle_type + (dir >= 0 ? 1 : 2)) % 3;
+            touched_engine = true;
+            break;
+    }
+    if (!touched_engine) {
+        int64_t now_ts = wall_ms();
+        if (now_ts <= g_cfg.gui_ts) now_ts = g_cfg.gui_ts + 1;
+        g_cfg.gui_ts = now_ts;
     }
     pthread_mutex_unlock(&g_cfg_mu);
-    cfg_save();
+    if (touched_engine) ecfg_save();
+    else cfg_save();
     refresh_panel_labels();
+    notify_java_cfg_sync();
 }
 
 static void cb_dec(void* arg) { step_param((int)(intptr_t)arg, -1); }
@@ -600,6 +690,10 @@ static void cb_inc(void* arg) { step_param((int)(intptr_t)arg, +1); }
 
 static void cb_edit(void* arg) {
     int id = (int)(intptr_t)arg;
+    if (id == PARAM_AI_VEH_TYPE) {
+        step_param(PARAM_AI_VEH_TYPE, +1);
+        return;
+    }
     RaceTweaksConfig c = cfg_snapshot();
     int64_t cur = 0;
     if (id == PARAM_RACERS) cur = c.racers;
@@ -607,10 +701,14 @@ static void cb_edit(void* arg) {
     else if (id == PARAM_ELIM_SEC) cur = c.elim_ms;
     else if (id == PARAM_KNOCKDOWN) cur = c.knockdown;
     else if (id == PARAM_TRAFFIC) cur = c.traffic;
+    bool en = ui_is_en();
+    const char* title = en ? PARAM_TITLES_EN[id] : PARAM_TITLES_ZH[id];
     const char* hint = (id == PARAM_ELIM_SEC)
-        ? "Enter seconds (0 = Default; decimals ok, e.g. 0.1, 0.333, 0.5, 30)"
-        : "Enter any number (0 = Default; e.g. 1024, 2048, 4096, 10000)";
-    jni_show_number_prompt(g_session_id, id, PARAM_TITLES[id], cur, hint);
+        ? (en ? "Enter seconds (0 = Default; decimals ok, e.g. 0.1, 0.333, 0.5, 30)"
+              : "输入秒数（0 = 默认；支持小数，如 0.1、0.333、0.5、30）")
+        : (en ? "Enter any number (0 = Default; e.g. 1024, 2048, 4096, 10000)"
+              : "输入任意非负整数（0 = 默认；如 1024、2048、4096、10000）");
+    jni_show_number_prompt(g_session_id, id, title, cur, hint);
 }
 
 // ============================================================================
@@ -854,7 +952,13 @@ static void cleanup_quickrace(void* screen) {
     g_qr_root       = nullptr;
     g_bottom_bar    = nullptr;
     g_select_btn    = nullptr;
-    for (int i = 0; i < PARAM_COUNT; ++i) g_val_btns[i] = nullptr;
+    g_title_lbl     = nullptr;
+    g_reset_btn     = nullptr;
+    g_ok_btn        = nullptr;
+    for (int i = 0; i < PARAM_COUNT; ++i) {
+        g_name_lbls[i] = nullptr;
+        g_val_btns[i]  = nullptr;
+    }
 }
 
 // Build detached full-screen native A8 popup (pushed via GuiMgr::PushWidget on long-press `select_button`)
@@ -908,7 +1012,8 @@ static void attach_to_quickrace(void* screen) {
     }
 
     SharedPtr title = find_widget(popup.px, "Event_Title_Label");
-    if (title.px) label_set_text(title.px, "MASSIVE RACE", 0);
+    g_title_lbl = title.px;
+    if (title.px) label_set_text(title.px, ui_is_en() ? "MASSIVE RACE" : "赛事参数设置", 0);
     sp_release(title);
 
     SharedPtr v_sp_top = find_widget(popup.px, "Vertical Spring099");
@@ -925,20 +1030,20 @@ static void attach_to_quickrace(void* screen) {
 
     container_remove_all(vroot.px);
 
-    // 2. Add header (weight 15) + top spacer (weight 2)
+    // 2. Add header (weight 13.5) + top spacer (weight 1.5)
     if (header.px) {
         widget_set_name(header.px, "a8pp_header");
         widget_set_min_max_size(header.px, 0.0f, 0.0f, 5000.0f, 5000.0f);
-        widget_set_stretch(header.px, 15.0f);
+        widget_set_stretch(header.px, 13.5f);
         container_add_child(vroot.px, header);
     }
     if (v_sp_top.px) {
         widget_set_name(v_sp_top.px, "a8pp_vsp_top");
-        widget_set_stretch(v_sp_top.px, 2.0f);
+        widget_set_stretch(v_sp_top.px, 1.5f);
         container_add_child(vroot.px, v_sp_top);
     }
 
-    // 3. Build 5 sleek transparent rows directly inside Vertical Container000:
+    // 3. Build 6 sleek transparent rows directly inside Vertical Container000 (6 * 11.5 = 69%):
     //    NO clunky white row background bar, bold white shadowed labels, borderless bold white clickable values!
     int built_rows = 0;
     for (int i = 0; i < PARAM_COUNT; ++i) {
@@ -967,7 +1072,7 @@ static void attach_to_quickrace(void* screen) {
         snprintf(nm, sizeof(nm), "a8pp_row_%d", i);
         widget_set_name(hbox.px, nm);
         widget_set_min_max_size(hbox.px, 0.0f, 0.0f, 5000.0f, 5000.0f);
-        widget_set_stretch(hbox.px, 13.0f); // 5 * 13 = 65% of inner height
+        widget_set_stretch(hbox.px, 11.5f); // 6 * 11.5 = 69% of inner height
 
         // Reconstruct horizontal row: [pad 4] [BOLD WHITE LABEL 40] [< 10] [BOLD WHITE VALUE 32] [> 10] [pad 4] = 100
         if (sp_l.px) {
@@ -978,8 +1083,9 @@ static void attach_to_quickrace(void* screen) {
         }
 
         snprintf(nm, sizeof(nm), "a8pp_lbl_%d", i);
-        SharedPtr name_lbl = make_white_label(nm, PARAM_LABELS[i], 40.0f);
+        SharedPtr name_lbl = make_white_label(nm, ui_is_en() ? PARAM_LABELS_EN[i] : PARAM_LABELS_ZH[i], 40.0f);
         if (name_lbl.px) {
+            g_name_lbls[i] = name_lbl.px;
             container_add_child(hbox.px, name_lbl);
         }
 
@@ -1035,21 +1141,22 @@ static void attach_to_quickrace(void* screen) {
 
         widget_set_name(footer.px, "a8pp_footer");
         widget_set_min_max_size(footer.px, 0.0f, 0.0f, 5000.0f, 5000.0f);
-        widget_set_stretch(footer.px, 14.0f);
+        widget_set_stretch(footer.px, 13.0f);
 
         if (f_spl.px) {
             widget_set_name(f_spl.px, "a8pp_fspl");
             widget_set_stretch(f_spl.px, 18.0f);
             container_add_child(footer.px, f_spl);
         }
-        SharedPtr rst = make_clean_btn(screen, "a8pp_reset_btn", "RESET", 28.0f, cb_reset_all, nullptr);
+        SharedPtr rst = make_clean_btn(screen, "a8pp_reset_btn", ui_is_en() ? "RESET" : "重置", 28.0f, cb_reset_all, nullptr, &g_reset_btn);
         if (rst.px) container_add_child(footer.px, rst);
         if (f_mid.px) container_add_child(footer.px, f_mid);
         if (ok_btn.px) {
+            g_ok_btn = ok_btn.px;
             widget_set_name(ok_btn.px, "a8pp_ok_btn");
             widget_set_min_max_size(ok_btn.px, 0.0f, 0.0f, 5000.0f, 5000.0f);
             widget_set_stretch(ok_btn.px, 28.0f);
-            label_set_text(ok_btn.px, "OK", 0);
+            label_set_text(ok_btn.px, ui_is_en() ? "OK" : "确定", 0);
             connect_button_click(screen, ok_btn.px, cb_close_popup, nullptr);
             container_add_child(footer.px, ok_btn);
         }
@@ -1069,7 +1176,7 @@ static void attach_to_quickrace(void* screen) {
 
     if (v_sp_bot.px) {
         widget_set_name(v_sp_bot.px, "a8pp_vsp_bot");
-        widget_set_stretch(v_sp_bot.px, 4.0f);
+        widget_set_stretch(v_sp_bot.px, 3.0f);
         container_add_child(vroot.px, v_sp_bot);
     }
 

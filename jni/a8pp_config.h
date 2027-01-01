@@ -24,7 +24,7 @@ struct RaceTweaksConfig {
     int64_t gui_ts    = 0; // last applied GUI timestamp to avoid clobbering newer in-game edits
 };
 
-static constexpr int ENGINE_CFG_COUNT = 78;
+static constexpr int ENGINE_CFG_COUNT = 79;
 
 struct EngineConfig {
     // Group 1: Rendering & Visibility
@@ -114,8 +114,8 @@ struct EngineConfig {
     int32_t cheat_inf_nitro         = 0;   // [59] 0..1 (player infinite nitro + bike supercharge)
     int32_t cheat_mass_pct          = 100; // [60] 10..5000 (% vehicle weight; >100% rams opponents/traffic flying!)
     int32_t cheat_instant_kd        = 0;   // [61] 0..1 (touching any AI opponent triggers instant Takedown)
-    int32_t cheat_top_speed_pct     = 100; // [62] 50..300 (% player top speed cap + smooth overdrive)
-    int32_t cheat_accel_pct         = 100; // [63] 50..500 (% player wheel torque, braking & nitro thrust)
+    int32_t cheat_top_speed_pct     = 100; // [62] 50..500 (% player top speed cap + autopilot; 505 = unlimited)
+    int32_t cheat_accel_pct         = 100; // [63] 50..500 (% player handling-safe accel & nitro thrust)
     int32_t cheat_gravity_pct       = 100; // [64] 20..300 (% player gravity scale)
     int32_t cheat_ai_speed_pct      = 100; // [65] 0..500 (% AI opponent speed scale, both Physics & Rail)
 
@@ -134,6 +134,7 @@ struct EngineConfig {
     int32_t gpu_inst_game_cam        = 1;  // [75] 0..1 (race and cinematic cameras)
     int32_t gpu_inst_min_dist_m      = 60; // [76] 0..500 (racers, all cameras)
     int32_t traffic_density_pct      = 100; // [77] 25..500 (% traffic spawn packing density; 100=default)
+    int32_t ai_vehicle_type          = 0;   // [78] 0=All, 1=Cars Only, 2=Bikes Only
 };
 
 static pthread_mutex_t g_cfg_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -225,7 +226,7 @@ static void ecfg_sanitize(EngineConfig& e) {
     e.cheat_inf_nitro         = clamp_range_i32(e.cheat_inf_nitro, 0, 1);
     e.cheat_mass_pct          = clamp_range_i32(e.cheat_mass_pct, 10, 5000);
     e.cheat_instant_kd        = clamp_range_i32(e.cheat_instant_kd, 0, 1);
-    e.cheat_top_speed_pct     = clamp_range_i32(e.cheat_top_speed_pct, 50, 300);
+    e.cheat_top_speed_pct     = clamp_range_i32(e.cheat_top_speed_pct, 50, 505);
     e.cheat_accel_pct         = clamp_range_i32(e.cheat_accel_pct, 50, 500);
     e.cheat_gravity_pct       = clamp_range_i32(e.cheat_gravity_pct, 20, 300);
     e.cheat_ai_speed_pct      = clamp_range_i32(e.cheat_ai_speed_pct, 0, 500);
@@ -241,6 +242,7 @@ static void ecfg_sanitize(EngineConfig& e) {
     e.gpu_inst_game_cam        = clamp_range_i32(e.gpu_inst_game_cam, 0, 1);
     e.gpu_inst_min_dist_m      = clamp_range_i32(e.gpu_inst_min_dist_m, 0, 500);
     e.traffic_density_pct      = clamp_range_i32(e.traffic_density_pct, 25, 500);
+    e.ai_vehicle_type          = clamp_range_i32(e.ai_vehicle_type, 0, 2);
 }
 
 static void cfg_set_dir(const char* dir) {
@@ -346,6 +348,7 @@ static void ecfg_apply_array(const int32_t* v, int count) {
     if (count > 75) g_ecfg.gpu_inst_game_cam        = v[75];
     if (count > 76) g_ecfg.gpu_inst_min_dist_m      = v[76];
     if (count > 77) g_ecfg.traffic_density_pct      = v[77];
+    if (count > 78) g_ecfg.ai_vehicle_type          = v[78];
     ecfg_sanitize(g_ecfg);
     EngineConfig s = g_ecfg;
     pthread_mutex_unlock(&g_cfg_mu);
@@ -449,6 +452,8 @@ static void ecfg_load() {
         else if (!strcmp(key, "gpu_inst_game_cam"))        g_ecfg.gpu_inst_game_cam = val;
         else if (!strcmp(key, "gpu_inst_min_dist_m"))      g_ecfg.gpu_inst_min_dist_m = val;
         else if (!strcmp(key, "traffic_density_pct"))      g_ecfg.traffic_density_pct = val;
+        else if (!strcmp(key, "ai_vehicle_type"))          g_ecfg.ai_vehicle_type = val;
+        else if (!strcmp(key, "no_ai_bikes"))              g_ecfg.ai_vehicle_type = (val != 0) ? 1 : 0;
     }
     fclose(f);
     ecfg_sanitize(g_ecfg);
@@ -542,6 +547,7 @@ static void ecfg_save() {
     fprintf(f, "gpu_inst_game_cam=%d\n", e.gpu_inst_game_cam);
     fprintf(f, "gpu_inst_min_dist_m=%d\n", e.gpu_inst_min_dist_m);
     fprintf(f, "traffic_density_pct=%d\n", e.traffic_density_pct);
+    fprintf(f, "ai_vehicle_type=%d\n", e.ai_vehicle_type);
     fclose(f);
     pthread_mutex_unlock(&g_cfg_mu);
 }

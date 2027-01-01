@@ -70,6 +70,7 @@ public final class InGameOverlay {
 
     private static final int[] CAT_ORDER = new int[] {
         CAT_PRESETS,
+        EngineConfigSchema.CAT_RACE,
         EngineConfigSchema.CAT_UTILITY,
         EngineConfigSchema.CAT_CHEAT,
         EngineConfigSchema.CAT_RENDER,
@@ -126,6 +127,13 @@ public final class InGameOverlay {
     private final List<UserPresetStore.UserPreset> mUserPresets = new ArrayList<>();
     private String mActivePresetId = "";
     private long mPresetsTs = 0L;
+
+    private int mRaceRacers = 0;
+    private int mRaceLaps = 0;
+    private int mRaceElimMs = 0;
+    private int mRaceKnockdown = 0;
+    private int mRaceTraffic = 0;
+    private long mRaceTs = 0L;
 
     private float mMoveFwd = 0f;
     private float mMoveRight = 0f;
@@ -592,6 +600,15 @@ public final class InGameOverlay {
         sMain.post(new SyncPresetsTask(this, userPresetsJson, activePresetId, ts));
     }
 
+    public void syncRaceConfig(final int racers, final int laps, final int elimMs,
+                               final int knockdown, final int traffic, final long ts) {
+        sMain.post(new SyncRaceTask(this, racers, laps, elimMs, knockdown, traffic, ts));
+    }
+
+    public void syncSingleEngineVal(final int index, final int val) {
+        sMain.post(new SyncSingleValTask(this, index, val));
+    }
+
     public void setEnabled(final Activity act, final boolean enabled) {
         sMain.post(new SetEnabledTask(this, act, enabled));
     }
@@ -659,6 +676,131 @@ public final class InGameOverlay {
             if (ov.mPanelOpen && ov.mSelectedCat == CAT_PRESETS && ov.mParamsContainer != null) {
                 ov.rebuildCategoryRows();
             }
+        }
+    }
+
+    private static final class SyncRaceTask implements Runnable {
+        private final InGameOverlay ov;
+        private final int racers, laps, elimMs, kd, traffic;
+        private final long ts;
+        SyncRaceTask(InGameOverlay ov, int racers, int laps, int elimMs, int kd, int traffic, long ts) {
+            this.ov = ov; this.racers = racers; this.laps = laps;
+            this.elimMs = elimMs; this.kd = kd; this.traffic = traffic; this.ts = ts;
+        }
+        @Override public void run() {
+            if (ov.mRaceTs > 0L && ts > 0L && ts < ov.mRaceTs) return;
+            if (ts > ov.mRaceTs) ov.mRaceTs = ts;
+            ov.mRaceRacers = Math.max(0, racers);
+            ov.mRaceLaps = Math.max(0, laps);
+            ov.mRaceElimMs = Math.max(0, elimMs);
+            ov.mRaceKnockdown = Math.max(0, kd);
+            ov.mRaceTraffic = Math.max(0, traffic);
+            if (ov.mPanelOpen && ov.mSelectedCat == EngineConfigSchema.CAT_RACE && ov.mParamsContainer != null) {
+                ov.rebuildCategoryRows();
+            }
+        }
+    }
+
+    private static final class SyncSingleValTask implements Runnable {
+        private final InGameOverlay ov;
+        private final int index, val;
+        SyncSingleValTask(InGameOverlay ov, int index, int val) {
+            this.ov = ov; this.index = index; this.val = val;
+        }
+        @Override public void run() {
+            if (index >= 0 && index < ov.mVals.length) {
+                ov.mVals[index] = val;
+                if (ov.mPanelOpen && ov.mParamsContainer != null) {
+                    ov.rebuildCategoryRows();
+                }
+            }
+        }
+    }
+
+    private static final class OverlayParamChipClick implements View.OnClickListener {
+        private final InGameOverlay ov;
+        private final EngineConfigSchema.ParamDef def;
+        private final int val;
+        OverlayParamChipClick(InGameOverlay ov, EngineConfigSchema.ParamDef def, int val) {
+            this.ov = ov; this.def = def; this.val = val;
+        }
+        @Override public void onClick(View v) {
+            ov.applyOverlayNumericValue(def, val);
+        }
+    }
+
+    private static final class OverlayRaceChipClick implements View.OnClickListener {
+        private final InGameOverlay ov;
+        private final int fieldId;
+        private final int val;
+        OverlayRaceChipClick(InGameOverlay ov, int fieldId, int val) {
+            this.ov = ov; this.fieldId = fieldId; this.val = val;
+        }
+        @Override public void onClick(View v) {
+            ov.applyOverlayRaceField(fieldId, val);
+        }
+    }
+
+    private static final class OverlayRacePillClick implements View.OnClickListener {
+        private final InGameOverlay ov;
+        private final int fieldId;
+        OverlayRacePillClick(InGameOverlay ov, int fieldId) {
+            this.ov = ov; this.fieldId = fieldId;
+        }
+        @Override public void onClick(View v) {
+            ov.showOverlayRaceNumberDialog(fieldId);
+        }
+    }
+
+    private static final class OverlayRaceNumOk implements DialogInterface.OnClickListener {
+        private final InGameOverlay ov;
+        private final int fieldId;
+        private final EditText input;
+        OverlayRaceNumOk(InGameOverlay ov, int fieldId, EditText input) {
+            this.ov = ov; this.fieldId = fieldId; this.input = input;
+        }
+        @Override public void onClick(DialogInterface dialog, int which) {
+            String raw = input.getText().toString().trim();
+            if (raw.isEmpty()) {
+                ov.applyOverlayRaceField(fieldId, 0);
+                return;
+            }
+            if (fieldId == 2) {
+                try {
+                    String norm = raw.replace(',', '.').replace('，', '.').replace('。', '.').replace('．', '.');
+                    double sec = Double.parseDouble(norm);
+                    if (Double.isNaN(sec) || Double.isInfinite(sec) || sec < 0.0 || sec > 2147483.0) {
+                        ov.showToast(ov.tr("请输入有效秒数（如 0.333）", "Please enter valid seconds (e.g. 0.333)"));
+                        return;
+                    }
+                    int ms = (sec <= 0.0) ? 0 : Math.max(50, (int) Math.round(sec * 1000.0));
+                    ov.applyOverlayRaceField(fieldId, ms);
+                } catch (NumberFormatException ignored) {
+                    ov.showToast(ov.tr("请输入有效秒数（如 0.333）", "Please enter valid seconds (e.g. 0.333)"));
+                }
+            } else {
+                try {
+                    long v = Long.parseLong(raw);
+                    if (v < 0L) v = 0L;
+                    if (fieldId == 0 && v > 16384L) v = 16384L;
+                    if (fieldId == 1 && v > 99L) v = 99L;
+                    if (v > Integer.MAX_VALUE) v = Integer.MAX_VALUE;
+                    ov.applyOverlayRaceField(fieldId, (int) v);
+                } catch (NumberFormatException ignored) {
+                    ov.showToast(ov.tr("请输入有效整数", "Please enter a valid integer"));
+                }
+            }
+        }
+    }
+
+    private static final class OverlayRaceNumDefault implements DialogInterface.OnClickListener {
+        private final InGameOverlay ov;
+        private final int fieldId;
+        OverlayRaceNumDefault(InGameOverlay ov, int fieldId) {
+            this.ov = ov; this.fieldId = fieldId;
+        }
+        @Override public void onClick(DialogInterface dialog, int which) {
+            ov.applyOverlayRaceField(fieldId, 0);
         }
     }
 
@@ -1348,8 +1490,8 @@ public final class InGameOverlay {
         LinearLayout tabRow = new LinearLayout(act);
         tabRow.setOrientation(LinearLayout.HORIZONTAL);
         mTabViews.clear();
-        String[] shortZh = {"渲染", "物理", "画质", "HUD", "交通", "高级", "作弊", "功能"};
-        String[] shortEn = {"Render", "Phys", "Quality", "HUD", "Traffic", "Adv", "Cheats", "Tools"};
+        String[] shortZh = {"渲染", "物理", "画质", "HUD", "交通", "高级", "作弊", "功能", "赛事"};
+        String[] shortEn = {"Render", "Phys", "Quality", "HUD", "Traffic", "Adv", "Cheats", "Tools", "Race"};
         for (int i = 0; i < CAT_ORDER.length; ++i) {
             int cat = CAT_ORDER[i];
             TextView tv = new TextView(act);
@@ -1807,6 +1949,10 @@ public final class InGameOverlay {
             return;
         }
 
+        if (mSelectedCat == EngineConfigSchema.CAT_RACE) {
+            buildOverlayRaceRows(act);
+        }
+
         if (mSelectedCat == EngineConfigSchema.CAT_CHEAT) {
             boolean onlineLocked = RaceTweaksHook.isInRaceNative() && !RaceTweaksHook.isSinglePlayerAllowedNative();
             TextView notice = new TextView(act);
@@ -1871,25 +2017,56 @@ public final class InGameOverlay {
                 top.addView(pill);
                 row.addView(top);
 
-                SeekBar sb = new SeekBar(act);
-                int step = Math.max(1, def.step);
-                int maxSteps = Math.max(1, (def.maxVal - def.minVal) / step);
-                int prog = (mVals[def.index] - def.minVal) / step;
-                if (prog < 0) prog = 0;
-                if (prog > maxSteps) prog = maxSteps;
-                sb.setMax(maxSteps);
-                sb.setProgress(prog);
-                if (Build.VERSION.SDK_INT >= 21) {
-                    sb.setProgressTintList(ColorStateList.valueOf(COL_CYAN));
-                    sb.setThumbTintList(ColorStateList.valueOf(COL_CYAN));
-                    sb.setProgressBackgroundTintList(ColorStateList.valueOf(0xFF283A57));
-                }
-                sb.setOnSeekBarChangeListener(new OverlaySeekListener(this, def, pill));
                 pill.setOnClickListener(new OverlayPillClick(this, def));
-                LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                sLp.topMargin = dp(2);
-                row.addView(sb, sLp);
+                if (def.index == 78) {
+                    int curVal = mVals[78];
+                    pill.setTextColor(curVal > 0 ? 0xFFFFB066 : COL_TEXT_SEC);
+                    pill.setBackground(roundRect(curVal > 0 ? 0xCC33180A : 0xFF132238, curVal > 0 ? 0xFFFF8C2E : 0xFF284266, 1, 6));
+                    String[] labels = mIsEn
+                        ? new String[]{"All", "Cars Only", "Bikes Only"}
+                        : new String[]{"全部", "仅汽车", "仅摩托"};
+                    LinearLayout chipRow = new LinearLayout(act);
+                    chipRow.setOrientation(LinearLayout.HORIZONTAL);
+                    for (int ci = 0; ci < labels.length; ++ci) {
+                        boolean sel = (curVal == ci);
+                        TextView chip = new TextView(act);
+                        chip.setText(labels[ci]);
+                        chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+                        chip.setTypeface(Typeface.DEFAULT_BOLD);
+                        chip.setGravity(Gravity.CENTER);
+                        chip.setTextColor(sel ? 0xFFFFB066 : COL_TEXT_SEC);
+                        chip.setBackground(roundRect(sel ? 0xCC33180A : 0xFF0E1A2B, sel ? 0xFFFF8C2E : 0xFF22344F, 1, 6));
+                        chip.setPadding(dp(8), dp(4), dp(8), dp(4));
+                        chip.setOnClickListener(new OverlayParamChipClick(this, def, ci));
+                        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                        if (ci > 0) cLp.leftMargin = dp(5);
+                        chipRow.addView(chip, cLp);
+                    }
+                    LinearLayout.LayoutParams crLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    crLp.topMargin = dp(5);
+                    row.addView(chipRow, crLp);
+                } else {
+                    SeekBar sb = new SeekBar(act);
+                    int step = Math.max(1, def.step);
+                    int maxSteps = Math.max(1, (def.maxVal - def.minVal) / step);
+                    int prog = (mVals[def.index] - def.minVal) / step;
+                    if (prog < 0) prog = 0;
+                    if (prog > maxSteps) prog = maxSteps;
+                    sb.setMax(maxSteps);
+                    sb.setProgress(prog);
+                    if (Build.VERSION.SDK_INT >= 21) {
+                        sb.setProgressTintList(ColorStateList.valueOf(COL_CYAN));
+                        sb.setThumbTintList(ColorStateList.valueOf(COL_CYAN));
+                        sb.setProgressBackgroundTintList(ColorStateList.valueOf(0xFF283A57));
+                    }
+                    sb.setOnSeekBarChangeListener(new OverlaySeekListener(this, def, pill));
+                    LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    sLp.topMargin = dp(2);
+                    row.addView(sb, sLp);
+                }
             }
 
             mParamsContainer.addView(row, rLp);
@@ -1911,7 +2088,229 @@ public final class InGameOverlay {
         rebuildCategoryRows();
     }
 
+    private int getOverlayRaceFieldVal(int fieldId) {
+        switch (fieldId) {
+            case 0: return mRaceRacers;
+            case 1: return mRaceLaps;
+            case 2: return mRaceElimMs;
+            case 3: return mRaceKnockdown;
+            case 4: return mRaceTraffic;
+            default: return 0;
+        }
+    }
+
+    private String formatOverlayRaceField(int fieldId) {
+        switch (fieldId) {
+            case 0:
+                return mRaceRacers > 0
+                    ? (mIsEn ? (mRaceRacers + " racers") : (mRaceRacers + " 人"))
+                    : tr("默认 (8)", "Def (8)");
+            case 1:
+                return mRaceLaps > 0
+                    ? (mIsEn ? (mRaceLaps == 1 ? "1 lap" : (mRaceLaps + " laps")) : (mRaceLaps + " 圈"))
+                    : tr("默认", "Default");
+            case 2:
+                return EngineConfigSchema.formatElimMs(mRaceElimMs, mIsEn);
+            case 3:
+                return mRaceKnockdown > 0
+                    ? (mIsEn ? String.valueOf(mRaceKnockdown) : (mRaceKnockdown + " 辆"))
+                    : tr("默认 (15)", "Def (15)");
+            case 4:
+                return mRaceTraffic > 0
+                    ? (mIsEn ? (mRaceTraffic + " cars") : (mRaceTraffic + " 辆"))
+                    : tr("默认 (关)", "Def (Off)");
+            default:
+                return tr("默认", "Default");
+        }
+    }
+
+    private void applyOverlayRaceField(int fieldId, int val) {
+        if (val < 0) val = 0;
+        switch (fieldId) {
+            case 0: mRaceRacers = val; break;
+            case 1: mRaceLaps = val; break;
+            case 2: mRaceElimMs = val; break;
+            case 3: mRaceKnockdown = val; break;
+            case 4: mRaceTraffic = val; break;
+            default: return;
+        }
+        mRaceTs = System.currentTimeMillis();
+        RaceTweaksHook.applyOverlayRaceConfig(mRaceRacers, mRaceLaps, mRaceElimMs, mRaceKnockdown, mRaceTraffic);
+        rebuildCategoryRows();
+    }
+
+    private void addOverlayRaceRow(Activity act, int fieldId, String title, int[] presetVals, String[] presetLabels) {
+        LinearLayout row = new LinearLayout(act);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setBackground(roundRect(COL_SURFACE, 0xFF1D2940, 1, 8));
+        row.setPadding(dp(8), dp(6), dp(8), dp(6));
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rLp.bottomMargin = dp(5);
+
+        LinearLayout top = new LinearLayout(act);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView tvTitle = new TextView(act);
+        tvTitle.setText(title);
+        tvTitle.setTextColor(COL_TEXT_PRI);
+        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        top.addView(tvTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        int curVal = getOverlayRaceFieldVal(fieldId);
+        TextView pill = new TextView(act);
+        pill.setText(formatOverlayRaceField(fieldId));
+        pill.setTextColor(curVal > 0 ? 0xFFFFB066 : COL_TEXT_SEC);
+        pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        pill.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        pill.setBackground(roundRect(curVal > 0 ? 0xCC33180A : 0xFF132238, curVal > 0 ? 0xFFFF8C2E : 0xFF284266, 1, 6));
+        pill.setPadding(dp(8), dp(3), dp(8), dp(3));
+        pill.setOnClickListener(new OverlayRacePillClick(this, fieldId));
+        top.addView(pill);
+        row.addView(top);
+
+        HorizontalScrollView hsv = new HorizontalScrollView(act);
+        hsv.setHorizontalScrollBarEnabled(false);
+        LinearLayout chipRow = new LinearLayout(act);
+        chipRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (int i = 0; i < presetVals.length; ++i) {
+            boolean sel = (curVal == presetVals[i]);
+            TextView chip = new TextView(act);
+            chip.setText(presetLabels[i]);
+            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+            chip.setTypeface(Typeface.DEFAULT_BOLD);
+            chip.setTextColor(sel ? 0xFFFFB066 : COL_TEXT_SEC);
+            chip.setBackground(roundRect(sel ? 0xCC33180A : 0xFF0E1A2B, sel ? 0xFFFF8C2E : 0xFF22344F, 1, 6));
+            chip.setPadding(dp(8), dp(3), dp(8), dp(3));
+            chip.setOnClickListener(new OverlayRaceChipClick(this, fieldId, presetVals[i]));
+            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) cLp.leftMargin = dp(5);
+            chipRow.addView(chip, cLp);
+        }
+        hsv.addView(chipRow);
+        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hLp.topMargin = dp(5);
+        row.addView(hsv, hLp);
+
+        mParamsContainer.addView(row, rLp);
+    }
+
+    private void buildOverlayRaceRows(Activity act) {
+        TextView notice = new TextView(act);
+        notice.setText(tr(
+            "快速比赛参数与主界面 / 长按 Select 弹窗实时互通（下一局或重开生效）",
+            "Synced live with companion App & long-press Select popup (applies on race start/restart)"));
+        notice.setTextColor(0xFFFFD580);
+        notice.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        notice.setTypeface(Typeface.DEFAULT_BOLD);
+        notice.setBackground(roundRect(0xCC331D08, COL_AMBER, 1, 7));
+        notice.setPadding(dp(8), dp(6), dp(8), dp(6));
+        LinearLayout.LayoutParams nLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nLp.bottomMargin = dp(6);
+        mParamsContainer.addView(notice, nLp);
+
+        String defLbl = tr("默认", "Def");
+        addOverlayRaceRow(act, 0, tr("参赛车手总数", "Total Racers"),
+            new int[]{0, 512, 1024, 2048, 4096, 10000},
+            new String[]{defLbl, "512", "1024", "2048", "4096", "10K"});
+        addOverlayRaceRow(act, 1, tr("比赛圈数", "Race Laps"),
+            new int[]{0, 1, 2, 3, 5, 10},
+            mIsEn ? new String[]{"Def", "1L", "2L", "3L", "5L", "10L"}
+                  : new String[]{"默认", "1圈", "2圈", "3圈", "5圈", "10圈"});
+        addOverlayRaceRow(act, 2, tr("淘汰赛间隔时间", "Elimination Interval"),
+            new int[]{0, 100, 333, 1000, 5000, 15000},
+            new String[]{defLbl, "0.1s", "0.33s", "1s", "5s", "15s"});
+        addOverlayRaceRow(act, 3, tr("撞毁模式目标数", "Knockdown Target"),
+            new int[]{0, 15, 50, 100, 500, 1000},
+            new String[]{defLbl, "15", "50", "100", "500", "1000"});
+        addOverlayRaceRow(act, 4, tr("交通车密度", "Traffic Density"),
+            new int[]{0, 128, 512, 2048, 4096, 8192},
+            new String[]{defLbl, "128", "512", "2048", "4096", "8192"});
+    }
+
+    private void showOverlayRaceNumberDialog(int fieldId) {
+        Activity act = mActRef.get();
+        if (act == null || act.isFinishing() || act.isDestroyed()) return;
+        LinearLayout box = new LinearLayout(act);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(10), dp(16), dp(6));
+
+        String title;
+        String hintText;
+        switch (fieldId) {
+            case 0:
+                title = tr("参赛车手总数", "Total Racers");
+                hintText = tr("输入 0 = 默认（8 人），支持 1 ~ 16384", "Enter 0 = Default (8), supports 1 ~ 16384");
+                break;
+            case 1:
+                title = tr("比赛圈数", "Race Laps");
+                hintText = tr("输入 0 = 默认，支持 1 ~ 99 圈", "Enter 0 = Default, supports 1 ~ 99 laps");
+                break;
+            case 2:
+                title = tr("淘汰赛间隔时间（秒）", "Elimination Interval (Sec)");
+                hintText = tr("输入 0 = 默认（30s）；支持小数如 0.1、0.333", "Enter 0 = Default (30s); decimals ok e.g. 0.1, 0.333");
+                break;
+            case 3:
+                title = tr("撞毁模式目标数", "Knockdown Target");
+                hintText = tr("输入 0 = 默认（15 辆）", "Enter 0 = Default (15)");
+                break;
+            default:
+                title = tr("交通车密度", "Traffic Density");
+                hintText = tr("输入 0 = 默认（关闭），支持自定义总数", "Enter 0 = Default (Off), custom traffic total");
+                break;
+        }
+
+        TextView hint = new TextView(act);
+        hint.setText(hintText);
+        hint.setTextColor(COL_TEXT_SEC);
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        box.addView(hint);
+
+        EditText et = new EditText(act);
+        et.setSingleLine(true);
+        if (fieldId == 2) {
+            et.setKeyListener(android.text.method.DigitsKeyListener.getInstance("0123456789.,，。．"));
+            et.setRawInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+            if (mRaceElimMs > 0) {
+                String secStr = String.format(java.util.Locale.US, "%.3f", mRaceElimMs / 1000.0)
+                    .replaceAll("0+$", "").replaceAll("\\.$", "");
+                et.setText(secStr);
+            }
+        } else {
+            et.setInputType(InputType.TYPE_CLASS_NUMBER);
+            int cur = getOverlayRaceFieldVal(fieldId);
+            if (cur > 0) et.setText(String.valueOf(cur));
+        }
+        et.selectAll();
+        et.setTextColor(Color.WHITE);
+        et.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        et.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f);
+        box.addView(et);
+
+        AlertDialog.Builder b = new AlertDialog.Builder(act, android.R.style.Theme_DeviceDefault_Dialog_Alert);
+        b.setTitle(title);
+        b.setView(box);
+        b.setPositiveButton(tr("确定", "OK"), new OverlayRaceNumOk(this, fieldId, et));
+        b.setNeutralButton(tr("恢复默认", "Default"), new OverlayRaceNumDefault(this, fieldId));
+        b.setNegativeButton(tr("取消", "Cancel"), null);
+        AlertDialog dlg = b.create();
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        }
+        dlg.show();
+        et.requestFocus();
+    }
+
     private void showOverlayParamNumberDialog(EngineConfigSchema.ParamDef def) {
+        if (def.index == 78) {
+            applyOverlayNumericValue(def, (mVals[78] + 1) % 3);
+            return;
+        }
         Activity act = mActRef.get();
         if (act == null || act.isFinishing() || act.isDestroyed()) return;
         LinearLayout box = new LinearLayout(act);
@@ -1921,9 +2320,15 @@ public final class InGameOverlay {
         TextView hint = new TextView(act);
         String unit = def.getUnit(mIsEn);
         String unitSuffix = unit.isEmpty() ? "" : (" " + unit);
-        hint.setText(tr(
-            "有效范围：" + def.minVal + " ~ " + def.maxVal + unitSuffix + "（默认 " + def.defVal + "）",
-            "Valid range: " + def.minVal + " ~ " + def.maxVal + unitSuffix + " (Default " + def.defVal + ")"));
+        if (def.index == 62) {
+            hint.setText(tr(
+                "有效范围：50 ~ 500 %，输入 505 = ∞（完全不限速）（默认 100）",
+                "Valid range: 50 ~ 500 %, enter 505 = ∞ (Unlimited) (Default 100)"));
+        } else {
+            hint.setText(tr(
+                "有效范围：" + def.minVal + " ~ " + def.maxVal + unitSuffix + "（默认 " + def.defVal + "）",
+                "Valid range: " + def.minVal + " ~ " + def.maxVal + unitSuffix + " (Default " + def.defVal + ")"));
+        }
         hint.setTextColor(COL_TEXT_SEC);
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         box.addView(hint);

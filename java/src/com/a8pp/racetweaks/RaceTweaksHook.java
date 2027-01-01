@@ -49,6 +49,7 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
     private static volatile boolean sEngineHooked = false;
     private static volatile boolean sReceiversRegistered = false;
     private static volatile boolean sOverlayEnabled = false;
+    private static volatile boolean sUiIsEn = false;
     private static XSharedPreferences sXPrefs = null;
     private static WeakReference<Activity> sCurrentActivity = new WeakReference<>(null);
     private static volatile Context sAppContext = null;
@@ -76,6 +77,7 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
     private static native void nativeSetFreeCamMove(float fwd, float right, float up);
     private static native void nativeAddFreeCamLook(float dyaw, float dpitch);
     private static native void nativeSetFreeCamSpeed(float speedMps);
+    private static native void nativeSetUiLang(boolean isEn);
     private static native boolean nativeIsInRace();
     private static native boolean nativeIsSinglePlayerAllowed();
 
@@ -277,6 +279,43 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
     }
 
     // Bridge helpers called by InGameOverlay
+    static void applyOverlayRaceConfig(int racers, int laps, int elimMs, int knockdown, int traffic) {
+        long ts = System.currentTimeMillis();
+        if (sNativeLoaded) {
+            try {
+                nativeApplyRaceConfig(ts, racers, laps, elimMs, knockdown, traffic);
+            } catch (Throwable t) {
+                Log.w(TAG, "applyOverlayRaceConfig error: " + t.getMessage());
+            }
+        }
+        Bundle b = new Bundle();
+        b.putLong(ConfigBridgeProvider.KEY_RACE_TS, ts);
+        b.putInt(ConfigBridgeProvider.KEY_RACE_RACERS, racers);
+        b.putInt(ConfigBridgeProvider.KEY_RACE_LAPS, laps);
+        b.putInt(ConfigBridgeProvider.KEY_RACE_ELIM_MS, elimMs);
+        b.putInt(ConfigBridgeProvider.KEY_RACE_KD, knockdown);
+        b.putInt(ConfigBridgeProvider.KEY_RACE_TRAFFIC, traffic);
+        getBridgeHandler().post(new BridgeCallTask(ConfigBridgeProvider.METHOD_SET_RACE, b));
+    }
+
+    // Called from native a8pp_native_ui.h via JNI when user edits the long-press SELECT popup
+    public static void onPopupConfigChanged(int racers, int laps, int elimMs, int knockdown, int traffic, int aiVehicleType) {
+        int vt = (aiVehicleType < 0) ? 0 : ((aiVehicleType > 2) ? 2 : aiVehicleType);
+        long ts = System.currentTimeMillis();
+        InGameOverlay ov = InGameOverlay.get();
+        ov.syncRaceConfig(racers, laps, elimMs, knockdown, traffic, ts);
+        ov.syncSingleEngineVal(78, vt);
+        Bundle b = new Bundle();
+        b.putLong(ConfigBridgeProvider.KEY_RACE_TS, ts);
+        b.putInt(ConfigBridgeProvider.KEY_RACE_RACERS, racers);
+        b.putInt(ConfigBridgeProvider.KEY_RACE_LAPS, laps);
+        b.putInt(ConfigBridgeProvider.KEY_RACE_ELIM_MS, elimMs);
+        b.putInt(ConfigBridgeProvider.KEY_RACE_KD, knockdown);
+        b.putInt(ConfigBridgeProvider.KEY_RACE_TRAFFIC, traffic);
+        b.putInt("ai_vehicle_type", vt);
+        getBridgeHandler().post(new BridgeCallTask(ConfigBridgeProvider.METHOD_SET_RACE, b));
+    }
+
     static void applyOverlayEngineVals(int[] values, boolean syncBridgeImmediate) {
         if (!sNativeLoaded || values == null) return;
         try {
@@ -509,8 +548,11 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
 
             nativeApplyEngineConfig(values);
 
+            boolean isEn = GuiLang.isEnglish(langMode);
+            sUiIsEn = isEn;
+            try { nativeSetUiLang(isEn); } catch (Throwable ignored) {}
             InGameOverlay ov = InGameOverlay.get();
-            ov.setLanguageEnglish(GuiLang.isEnglish(langMode));
+            ov.setLanguageEnglish(isEn);
             if (hasFcSpeed) {
                 setFreeCamSpeedFromOverlay(fcSpeed);
                 ov.syncFreeCamSpeed(fcSpeed);
@@ -533,6 +575,7 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
             sOverlayEnabled = overlayOn;
             ov.setEnabled(sCurrentActivity.get(), overlayOn);
 
+            ov.syncRaceConfig(racers, laps, elimMs, knockdown, traffic, guiTs);
             if (guiTs > 0L) {
                 nativeApplyRaceConfig(guiTs, racers, laps, elimMs, knockdown, traffic);
             }
@@ -748,7 +791,9 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
                         throw new NumberFormatException();
                     if (sec > 0) val = Math.max(50L, Math.round(sec * 1000.0));
                 } catch (NumberFormatException ignored) {
-                    input.setError("Enter seconds from 0 to 2147483.647 (e.g. 0.125)");
+                    input.setError(sUiIsEn
+                        ? "Enter seconds from 0 to 2147483.647 (e.g. 0.125)"
+                        : "请输入 0 ~ 2147483.647 秒（如 0.125）");
                     return;
                 }
             } else if (!txt.isEmpty()) {
@@ -861,10 +906,11 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
                 layout.setPadding(pad, pad / 2, pad, pad / 2);
                 layout.setBackgroundColor(Color.parseColor("#0D1829"));
 
+                final boolean en = sUiIsEn;
                 TextView sub = new TextView(act);
                 sub.setText(hint != null ? hint : (isElimDecimal
-                    ? "Enter seconds (0 = Default; decimals supported, e.g. 0.5)"
-                    : "Input any positive integer (0 = Default)"));
+                    ? (en ? "Enter seconds (0 = Default; decimals supported, e.g. 0.5)" : "输入秒数（0 = 默认；支持小数，如 0.5）")
+                    : (en ? "Input any positive integer (0 = Default)" : "输入任意非负整数（0 = 默认）")));
                 sub.setTextColor(Color.parseColor("#88C8FF"));
                 sub.setTextSize(13f);
                 layout.addView(sub);
@@ -899,7 +945,9 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
                     }
                     input.selectAll();
                 } else {
-                    input.setHint(isElimDecimal ? "0 = Default (e.g. 0.5 or 30)" : "0 = Default");
+                    input.setHint(isElimDecimal
+                        ? (en ? "0 = Default (e.g. 0.5 or 30)" : "0 = 默认（如 0.5 或 30）")
+                        : (en ? "0 = Default" : "0 = 默认"));
                 }
                 layout.addView(input);
                 if (isElimDecimal) {
@@ -916,11 +964,11 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
                     layout.addView(shortcuts);
                 }
                 AlertDialog.Builder b = new AlertDialog.Builder(act, android.R.style.Theme_DeviceDefault_Dialog_Alert);
-                b.setTitle(title != null ? title : "Input Number");
+                b.setTitle(title != null ? title : (en ? "Input Number" : "输入数值"));
                 b.setView(layout);
-                b.setPositiveButton("OK", null);
-                b.setNeutralButton("DEFAULT", new DefaultClickListener(sessionId, paramId));
-                b.setNegativeButton("CANCEL", null);
+                b.setPositiveButton(en ? "OK" : "确定", null);
+                b.setNeutralButton(en ? "DEFAULT" : "恢复默认", new DefaultClickListener(sessionId, paramId));
+                b.setNegativeButton(en ? "CANCEL" : "取消", null);
 
                 final AlertDialog dlg = b.create();
                 final OkClickListener ok = new OkClickListener(sessionId, paramId, input);

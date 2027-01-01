@@ -16,7 +16,7 @@ public final class EngineConfigSchema {
     public static final String GAME_ENGINE_CFG      = GAME_CFG_DIR + "/a8pp_engine.cfg";
     public static final String GAME_PRESETS_SYNC    = GAME_CFG_DIR + "/a8pp_presets_overlay.json";
 
-    public static final int ENGINE_PARAM_COUNT = 78;
+    public static final int ENGINE_PARAM_COUNT = 79;
 
     // Quick Race preference keys (synced with a8pp_racetweaks.cfg)
     public static final String KEY_RACE_RACERS     = "race_racers";
@@ -40,7 +40,9 @@ public final class EngineConfigSchema {
     public static final int CAT_TRAFFIC  = 4;
     public static final int CAT_ADVANCED = 5;
     public static final int CAT_CHEAT    = 6;
+    public static final int TOP_SPEED_UNLIMITED = 505;
     public static final int CAT_UTILITY  = 7;
+    public static final int CAT_RACE     = 8;
 
     public static final String[] CATEGORY_TITLES = {
         "渲染与轨道车视距",
@@ -50,7 +52,8 @@ public final class EngineConfigSchema {
         "交通车系统",
         "高级引擎与诊断",
         "作弊与物理趣味（仅单机）",
-        "实用功能与视角控制"
+        "实用功能与视角控制",
+        "赛事规则与对手车辆"
     };
 
     public static final String[] CATEGORY_TITLES_EN = {
@@ -61,7 +64,8 @@ public final class EngineConfigSchema {
         "Traffic System",
         "Advanced Engine & Diagnostics",
         "Cheats & Physics Fun (SP Only)",
-        "Tools, Camera & Skip"
+        "Tools, Camera & Skip",
+        "Race Rules & Opponents"
     };
 
     public static final String[] CATEGORY_SUBTITLES = {
@@ -72,7 +76,8 @@ public final class EngineConfigSchema {
         "大赛事交通车上限、交通物理气泡与多车道散开",
         "大赛事阈值、AI 交互上限、追帧限流与贴花并行数",
         "仅离线单机模式可用，多人联机与线上杯赛自动禁用（无敌、无限氮气、车重、极速/加速等）",
-        "悬浮窗、电影模式、自动驾驶与跳过赛前过场/倒计时（均即时生效）"
+        "悬浮窗、电影模式、自动驾驶与跳过赛前过场/倒计时（均即时生效）",
+        "单机赛事 AI 对手选车限制（开局/重开生效）"
     };
 
     public static final String[] CATEGORY_SUBTITLES_EN = {
@@ -83,7 +88,8 @@ public final class EngineConfigSchema {
         "Large-race traffic cap, traffic physics bubble & multi-lane spread",
         "Large-race threshold, AI interact cap, catch-up guard & decal workers",
         "Offline Single-Player only; auto-disabled in Multiplayer & Online TLE events",
-        "Floating Overlay, Cinema Mode, Autopilot & Skip Pre-Race Cutscene/Countdown (all live)"
+        "Floating Overlay, Cinema Mode, Autopilot & Skip Pre-Race Cutscene/Countdown (all live)",
+        "Single-player AI opponent vehicle filters (applies on race start/restart)"
     };
 
     public static String getCategoryTitle(int category, boolean en) {
@@ -184,16 +190,16 @@ public final class EngineConfigSchema {
             "Max Draw Distance", "Furthest AI car culling horizon (visibility on long straights & overpasses, up to 4000m)", "m",
             false, 1200, 0, 4000, 50),
         new ParamDef(4,  CAT_RENDER, "rail_min_vis_m",
-            "轨道车最近显示距离", "非物理轨道车距离镜头小于此距离时隐藏（0 = 近距离也直接显示；同时作为无碰撞车辆渐隐完全隐形的距离）", "m",
-            "Rail Car Min Distance", "Hide non-physical rail cars closer than this distance (0 = always show; also full-fade cutoff for no-collision vehicles)", "m",
+            "轨道车最近显示距离", "非物理轨道车距离小于此值时隐藏（0 = 不隐藏；亦作无碰撞车辆完全隐形距离；超高速行驶时前方视野会自动按车速动态前推）", "m",
+            "Rail Car Min Distance", "Hide non-physical rail cars closer than this distance (0 = always show; auto-scales ahead at high speeds to keep sightlines clear)", "m",
             false, 60, 0, 300, 5),
         new ParamDef(56, CAT_RENDER, "rail_fade_enabled",
             "无碰撞车辆渐隐", "开启后，非物理轨道车、无敌状态物理车与无碰撞路人车靠近玩家时会随距离平滑透明渐隐，到达最近显示距离彻底隐形，防止突兀穿模或闪现", "",
             "No-Collision Vehicle Fade", "Smoothly fades rail cars, invincible physical cars & ghost traffic between Fade Range and Min Distance to prevent pass-through & pop-in", "",
             true, 1, 0, 1, 1),
         new ParamDef(57, CAT_RENDER, "rail_fade_dist_m",
-            "无碰撞车辆渐隐范围", "无碰撞车辆（轨道车/无敌物理车/无碰撞路人车）开始透明渐隐的距离（自动保持 ≥ 最近显示距离）", "m",
-            "No-Collision Fade Range", "Distance where no-collision vehicles (rail / invincible physical / ghost traffic) start fading out (always >= Min Distance)", "m",
+            "无碰撞车辆渐隐范围", "无碰撞车辆开始透明渐隐的基准距离（自动保持 ≥ 最近显示距离；超高速行驶时前方自动按车速等比提前渐隐，低速不变）", "m",
+            "No-Collision Fade Range", "Baseline distance where no-collision vehicles start fading out (auto-scales ahead at high speeds while keeping low-speed density intact)", "m",
             false, 100, 0, 400, 5),
         new ParamDef(5,  CAT_RENDER, "rail_max_vis_m",
             "轨道车最远显示距离", "轨道车最远显示距离（0 = 跟随最大渲染距离，最高 4000m）", "m",
@@ -465,12 +471,12 @@ public final class EngineConfigSchema {
             "Instant Takedown", "Touching any physical AI opponent immediately triggers a native Takedown with full credit & bonus", "",
             true, 0, 0, 1, 1),
         new ParamDef(62, CAT_CHEAT, "cheat_top_speed_pct",
-            "最高速度倍率", "调整玩家车辆最高极速上限并平滑突破红线（默认 100%，最高 300%）", "%",
-            "Top Speed Multiplier", "Scales player vehicle top speed cap with smooth overdrive past redline (default 100%, up to 300%)", "%",
-            false, 100, 50, 300, 5),
+            "最高速度倍率", "调整玩家车辆最高极速上限并平滑突破红线，同步生效于自动驾驶（默认 100%，最高 500%，拉至最右为 ∞ 完全不限速）", "%",
+            "Top Speed Multiplier", "Scales player vehicle top speed cap with smooth overdrive and Autopilot sync (default 100%, up to 500%, rightmost = ∞ Unlimited)", "%",
+            false, 100, 50, TOP_SPEED_UNLIMITED, 5),
         new ParamDef(63, CAT_CHEAT, "cheat_accel_pct",
-            "加速与氮气推力", "调整玩家车辆油门加速、刹车力度与氮气爆发推力（默认 100%，最高 500% 弹射起步）", "%",
-            "Accel & Nitro Thrust", "Scales player wheel torque, braking power & nitro boost thrust (default 100%, up to 500%)", "%",
+            "加速与氮气推力", "调整玩家车辆加速与氮气爆发推力（质心直推不抢抓地力，保持原版转向与漂移手感；默认 100%，最高 500%）", "%",
+            "Accel & Nitro Thrust", "Scales player acceleration & nitro thrust via clean center-of-mass boost, preserving vanilla steering & drift handling (default 100%, up to 500%)", "%",
             false, 100, 50, 500, 10),
         new ParamDef(64, CAT_CHEAT, "cheat_gravity_pct",
             "玩家重力倍率", "调整玩家车辆重力（默认 100%；调低如 30%~50% 飞坡超远滞空，调高如 200% 紧贴路面过弯稳如轨道）", "%",
@@ -479,7 +485,13 @@ public final class EngineConfigSchema {
         new ParamDef(65, CAT_CHEAT, "cheat_ai_speed_pct",
             "对手 AI 速度倍率", "调整所有对手 AI 车速（物理车与轨道车同步生效；默认 100%，0% 近乎停滞，最高 500% 超音速狂飙）", "%",
             "AI Opponent Speed Scale", "Scales all AI opponent speeds for both Physics & Rail cars (default 100%, 0% nearly frozen, up to 500% supersonic)", "%",
-            false, 100, 0, 500, 5)
+            false, 100, 0, 500, 5),
+
+        // Group 8: Race Rules & Opponents (78)
+        new ParamDef(78, CAT_RACE, "ai_vehicle_type",
+            "AI 使用车辆类型", "控制单机赛事中 AI 对手使用的车辆类型（全部 / 仅汽车 / 仅摩托，支持全员摩托极限测试；下一局或重开生效）", "",
+            "AI Vehicle Type", "Controls AI opponent vehicle type in SP races (All / Cars Only / Bikes Only, supports all-bikes stress test; applies on race start/restart)", "",
+            false, 0, 0, 2, 1, false, true)
     };
 
     public static int[] readEngineArray(SharedPreferences prefs) {
@@ -549,9 +561,20 @@ public final class EngineConfigSchema {
             if (val >= 200 && val % 100 == 0) return val + "% (" + (val / 100) + "x)";
             return val + "%";
         }
-        if (def.index == 62 || def.index == 63 || def.index == 64) {
+        if (def.index == 62) {
+            if (val >= TOP_SPEED_UNLIMITED) return en ? "∞ (Unlimited)" : "∞ (不限速)";
+            if (val == 100) return en ? "100% (Def)" : "100% (默认)";
+            if (val >= 200 && val % 100 == 0) return val + "% (" + (val / 100) + "x)";
+            return val + "%";
+        }
+        if (def.index == 63 || def.index == 64) {
             if (val == 100) return en ? "100% (Def)" : "100% (默认)";
             return val + "%";
+        }
+        if (def.index == 78) {
+            if (val == 1) return en ? "Cars Only" : "仅汽车";
+            if (val == 2) return en ? "Bikes Only" : "仅摩托";
+            return en ? "All" : "全部";
         }
         if (def.index == 65) {
             if (val == 100) return en ? "100% (Def)" : "100% (默认)";

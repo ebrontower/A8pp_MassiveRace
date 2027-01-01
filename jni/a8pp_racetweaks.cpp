@@ -52,6 +52,7 @@ static bool      g_large_race_safe = false;
 static JavaVM*   g_jvm = nullptr;
 static jclass    g_hook_cls = nullptr;
 static jmethodID g_mid_show_prompt = nullptr;
+static jmethodID g_mid_popup_cfg_changed = nullptr;
 static pthread_mutex_t g_hook_mu = PTHREAD_MUTEX_INITIALIZER;
 
 // ============================================================================
@@ -147,6 +148,21 @@ void jni_show_number_prompt(uint64_t session_id, int param_id, const char* title
     if (env->ExceptionCheck()) env->ExceptionClear();
     if (jTitle) env->DeleteLocalRef(jTitle);
     if (jHint)  env->DeleteLocalRef(jHint);
+    if (attached) g_jvm->DetachCurrentThread();
+}
+
+void jni_on_popup_config_changed(int32_t racers, int32_t laps, int32_t elim_ms, int32_t knockdown, int32_t traffic, int32_t no_ai_bikes) {
+    if (!g_jvm || !g_hook_cls || !g_mid_popup_cfg_changed) return;
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    if (g_jvm->GetEnv((void**)&env, JNI_VERSION_1_6) != JNI_OK || !env) {
+        if (g_jvm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return;
+        attached = true;
+    }
+    env->CallStaticVoidMethod(g_hook_cls, g_mid_popup_cfg_changed,
+                              (jint)racers, (jint)laps, (jint)elim_ms,
+                              (jint)knockdown, (jint)traffic, (jint)no_ai_bikes);
+    if (env->ExceptionCheck()) env->ExceptionClear();
     if (attached) g_jvm->DetachCurrentThread();
 }
 
@@ -526,6 +542,8 @@ Java_com_a8pp_racetweaks_RaceTweaksHook_nativeInit(JNIEnv* env, jclass cls, jstr
         g_hook_cls = (jclass)env->NewGlobalRef(cls);
         g_mid_show_prompt = env->GetStaticMethodID(
             g_hook_cls, "showNumberPrompt", "(JILjava/lang/String;JLjava/lang/String;)V");
+        g_mid_popup_cfg_changed = env->GetStaticMethodID(
+            g_hook_cls, "onPopupConfigChanged", "(IIIIII)V");
     }
     if (jCfgDir) {
         const char* s = env->GetStringUTFChars(jCfgDir, nullptr);
@@ -650,6 +668,11 @@ Java_com_a8pp_racetweaks_RaceTweaksHook_nativeAddFreeCamLook(JNIEnv*, jclass, jf
 JNIEXPORT void JNICALL
 Java_com_a8pp_racetweaks_RaceTweaksHook_nativeSetFreeCamSpeed(JNIEnv*, jclass, jfloat speedMps) {
     a8fc::set_freecam_speed(speedMps);
+}
+
+JNIEXPORT void JNICALL
+Java_com_a8pp_racetweaks_RaceTweaksHook_nativeSetUiLang(JNIEnv*, jclass, jboolean isEn) {
+    a8ui::set_ui_lang(isEn == JNI_TRUE);
 }
 
 JNIEXPORT jboolean JNICALL

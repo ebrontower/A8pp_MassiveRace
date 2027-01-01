@@ -41,6 +41,9 @@ static constexpr uint64_t OFF_AI_NAME_POP              = 0x00468f60; // AiNamePo
 
 static constexpr uintptr_t OFF_SETUP_INIT = 0xaff604, OFF_RESTART = 0xb03538;
 static constexpr uint64_t OFF_RACESETUP_CREATE_AI      = 0x00b05350; // RaceSetupSP::CreateAIRacer (7 reg args; Car & Bike)
+static constexpr uint64_t OFF_AI_POOL_POPULATE         = 0x00546bf4; // AiVehiclePool::Populate(pool, filter, ranksVec, flag, customList)
+static constexpr uint64_t OFF_VEH_DEF_GET_TYPE         = 0x0042e408; // GetVehicleType(vehDef) -> 0=Car, 1=Bike
+static constexpr uint64_t OFF_GLOBAL_VEH_MGR           = 0x028e3248; // VehicleManager* (+0x08..+0x10 all VehicleDef*)
 static constexpr uint64_t OFF_RACESETUP_SHUTDOWN       = 0x00b02aa8; // RaceSetupSP::Shutdown (vtable +0x98, NOT +0x38 Update!)
 static constexpr uint64_t OFF_GAMEMODE_UPDATE          = 0x00a42c64; // GameModeBase::Update(self, dt)
 static constexpr uint64_t OFF_GAMEMODE_PLAYER_CTRL     = 0x00a44ed8; // GameModeBase::+0x2F0 (PlayerInputController RTTI)
@@ -395,12 +398,20 @@ static int      g_last_fade_cnt    = 0;
 static int      g_last_traf_fade_cnt = 0;
 static uint32_t g_fade_sub_cnt     = 0;
 static uint32_t g_fade_draw_cnt    = 0;
-static void*    g_fade_ref_racer   = nullptr;
-static Vec3f    g_fade_ref_pos     = {0.f, 0.f, 0.f};
-static bool     g_fade_ref_valid   = false;
+static void*    g_fade_ref_racer      = nullptr;
+static Vec3f    g_fade_ref_pos        = {0.f, 0.f, 0.f};
+static Vec3f    g_fade_ref_prev_pos   = {0.f, 0.f, 0.f};
+static bool     g_fade_ref_prev_valid = false;
+static Vec3f    g_fade_ref_dir        = {0.f, 1.f, 0.f};
+static bool     g_fade_ref_has_dir    = false;
+static float    g_fade_ref_spd_mps    = 0.0f;
+static float    g_fade_speed_scale    = 1.0f;
+static float    g_fade_lead_m         = 0.0f;
+static float    g_fade_cam_back_m     = 0.0f;
+static bool     g_fade_ref_valid      = false;
 static bool     g_in_gamelevel_render = false;
-static uint64_t g_fade_last_ms     = 0;
-static float    g_fade_dt_sec      = 0.0167f;
+static uint64_t g_fade_last_ms        = 0;
+static float    g_fade_dt_sec         = 0.0167f;
 static int      g_last_sec_cand[4] = {};
 static int      g_last_sec_sel[4]  = {};
 
@@ -444,23 +455,51 @@ static constexpr uint32_t SMALL_FADE_CAP = 128u; // Non-large race AI cap <= 64
 static EntityFadeState g_traf_fade_tab[TRAF_FADE_CAP];
 static EntityFadeState g_small_fade_tab[SMALL_FADE_CAP];
 
-static inline float compute_nocoll_fade_target(float d2, const EngineConfig& ec) {
+// Anisotropic forward-corridor capsule distance squared:
+// - Lateral (adjacent lanes) & behind-camera distances use EXACT user sliders (never feels empty!).
+// - Along the player's driving path, stretches ahead by g_fade_lead_m (additive speed look-ahead,
+//   so even 0m/10m settings clear your lane in time at 500..2500+ km/h!) and covers the chase
+//   camera blind spot (g_fade_cam_back_m behind the car) so passing cars never flash on the lens.
+// - Ahead of the look-ahead tip, compresses longitudinal distance by 1/g_fade_speed_scale so the
+//   fade-out transition keeps a smooth multi-frame duration at high speed.
+static inline float compute_nocoll_eff_d2(float dx, float dy, float dz, float d2) {
+    if (!g_fade_ref_has_dir || (g_fade_lead_m <= 0.01f && g_fade_cam_back_m <= 0.01f && g_fade_speed_scale <= 1.001f)) {
+        return d2;
+    }
+    float along = dx * g_fade_ref_dir.x + dy * g_fade_ref_dir.y + dz * g_fade_ref_dir.z;
+    float perp2 = d2 - along * along;
+    if (perp2 < 0.0f) perp2 = 0.0f;
+    float along_eff;
+    if (along > g_fade_lead_m) {
+        along_eff = (along - g_fade_lead_m) / g_fade_speed_scale;
+    } else if (along < -g_fade_cam_back_m) {
+        along_eff = -(along + g_fade_cam_back_m);
+    } else {
+        along_eff = 0.0f;
+    }
+    return perp2 + along_eff * along_eff;
+}
+
+static inline float compute_nocoll_fade_target(float dx, float dy, float dz, float d2, const EngineConfig& ec) {
     if (!ec.rail_fade_enabled) return 1.0f;
     const float min_m  = (float)ec.rail_min_vis_m;
     const float fade_m = (float)ec.rail_fade_dist_m;
+    if (min_m <= 0.0f && fade_m <= 0.0f) return 1.0f;
+    const float eff_d2 = compute_nocoll_eff_d2(dx, dy, dz, d2);
     if (fade_m <= min_m) {
-        return (min_m > 0.0f && d2 <= min_m * min_m) ? 0.0f : 1.0f;
+        return (min_m > 0.0f && eff_d2 <= min_m * min_m) ? 0.0f : 1.0f;
     }
-    if (d2 <= min_m * min_m) return 0.0f;
-    if (d2 >= fade_m * fade_m) return 1.0f;
-    float d = sqrtf(d2);
+    if (eff_d2 <= min_m * min_m) return 0.0f;
+    if (eff_d2 >= fade_m * fade_m) return 1.0f;
+    float d = sqrtf(eff_d2);
     float t = (d - min_m) / (fade_m - min_m);
     float alpha = t * t * (3.0f - 2.0f * t);
     return (alpha < 0.015f) ? 0.0f : alpha;
 }
 
 // Tracks distance fade with zero lag while in no-collision state, and smooths
-// discrete solid <-> no-collision state transitions (~200-250ms) to prevent pop-in/out.
+// discrete solid <-> no-collision state transitions (fast enough in dense packs
+// at high speed so newly-ghosted cars never linger across the windshield).
 static inline float step_nocoll_fade(float prev_alpha, uint8_t& nocoll_locked,
                                      bool cur_nocoll, float target, float dt_sec,
                                      bool allow_down_ramp) {
@@ -473,7 +512,13 @@ static inline float step_nocoll_fade(float prev_alpha, uint8_t& nocoll_locked,
         return 1.0f;
     }
     if (!nocoll_locked && allow_down_ramp && prev_alpha > target + 0.015f) {
-        float next = prev_alpha - dt_sec * 5.0f;
+        if (target < 0.06f && g_fade_speed_scale >= 1.25f) {
+            nocoll_locked = 1;
+            return target;
+        }
+        float rate = 6.0f * g_fade_speed_scale;
+        if (target < 0.35f) rate = fmaxf(rate * 2.5f, 18.0f);
+        float next = prev_alpha - dt_sec * rate;
         if (next <= target + 0.01f) {
             nocoll_locked = 1;
             return target;
@@ -2318,6 +2363,12 @@ static void reset_race_state(bool restart = false) {
     g_last_fade_cnt = g_last_traf_fade_cnt = 0;
     g_fade_ref_racer = nullptr;
     g_fade_ref_valid = false;
+    g_fade_ref_prev_valid = false;
+    g_fade_ref_has_dir = false;
+    g_fade_ref_spd_mps = 0.0f;
+    g_fade_speed_scale = 1.0f;
+    g_fade_lead_m      = 0.0f;
+    g_fade_cam_back_m  = 0.0f;
     g_fade_last_ms = 0;
     memset(g_traf_fade_tab, 0, sizeof(g_traf_fade_tab));
     memset(g_small_fade_tab, 0, sizeof(g_small_fade_tab));
@@ -2834,6 +2885,103 @@ static void hud_sync_marker_pose(void* racer, char* item) {
 //  Dispatches BOTH Cars (0x00B04328) & Motorbikes (0x00B03DE4) for AI ONLY.
 // Preserve all car models and texLod=0. Limit only expensive optional effects.
 // ============================================================================
+// ============================================================================
+// Hook 0b: AiVehiclePool::Populate (0x00546BF4) — AI Vehicle Type Filter
+//  mode 0 = All (vanilla), 1 = Cars Only (GetVehicleType != 1), 2 = Bikes Only (== 1).
+//  When a bucket has 0 matching vehicles (e.g. Bikes Only in an S-class car race),
+//  fills in-place from global VehicleManager (+0x08..+0x10) so all-bikes stress
+//  tests work across EVERY class & race mode with zero heap allocator mismatch!
+// ============================================================================
+using FnAiPoolPopulate = void(*)(void* pool, void* filter, void* ranksVec, uint32_t flag, void* customList);
+static FnAiPoolPopulate orig_AiPoolPopulate = nullptr;
+
+static size_t collect_global_vehicles_by_type(uint32_t want_type, void** out, size_t max_out) {
+    if (!out || max_out == 0u || !g_base) return 0u;
+    void* vmgr = *(void**)(g_base + OFF_GLOBAL_VEH_MGR);
+    if (!vmgr) return 0u;
+    void** vbeg = *(void***)((char*)vmgr + 0x08);
+    void** vend = *(void***)((char*)vmgr + 0x10);
+    if (!vbeg || !vend || vend <= vbeg) return 0u;
+    size_t total = (size_t)(vend - vbeg);
+    if (total > 4096u) total = 4096u;
+    auto fn_get_type = (uint32_t(*)(void*))(g_base + OFF_VEH_DEF_GET_TYPE);
+    size_t cnt = 0u;
+    for (size_t i = 0; i < total && cnt < max_out; ++i) {
+        void* v = vbeg[i];
+        if (!v || !*(void***)v) continue;
+        auto fn_enabled = (bool(*)(void*))(*(void***)v)[0x200 / 8];
+        if (fn_enabled && !fn_enabled(v)) continue;
+        uint32_t vt = fn_get_type(v);
+        bool match = (want_type == 1u) ? (vt == 1u) : (vt == 0u);
+        if (match) out[cnt++] = v;
+    }
+    return cnt;
+}
+
+static void hook_AiPoolPopulate(void* pool, void* filter, void* ranksVec, uint32_t flag, void* customList) {
+    orig_AiPoolPopulate(pool, filter, ranksVec, flag, customList);
+    int32_t mode = ecfg_snapshot().ai_vehicle_type;
+    if (!pool || (mode != 1 && mode != 2)) return;
+
+    char* beg = *(char**)((char*)pool + 0x00);
+    char* end = *(char**)((char*)pool + 0x08);
+    if (!beg || !end || end <= beg) return;
+    uintptr_t bytes = (uintptr_t)(end - beg);
+    if ((bytes % 0x28u) != 0 || bytes > 4096u * 0x28u) return;
+
+    auto fn_get_type = (uint32_t(*)(void*))(g_base + OFF_VEH_DEF_GET_TYPE);
+    const uint32_t want_type = (mode == 2) ? 1u : 0u;
+    void* fallback_list[256];
+    size_t fallback_cnt = 0u;
+    bool fallback_loaded = false;
+    size_t removed_total = 0, kept_total = 0, fallback_buckets = 0;
+
+    for (char* b = beg; b < end; b += 0x28) {
+        void** cbeg = *(void***)(b + 0x10);
+        void** cend = *(void***)(b + 0x18);
+        void** ccap = *(void***)(b + 0x20);
+        if (!cbeg || !cend || cend <= cbeg) continue;
+        size_t n = (size_t)(cend - cbeg);
+        size_t cap = (ccap && ccap >= cend) ? (size_t)(ccap - cbeg) : n;
+        if (n > 4096u || cap == 0u) continue;
+
+        size_t match_cnt = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (cbeg[i] && (fn_get_type(cbeg[i]) == want_type)) ++match_cnt;
+        }
+        if (match_cnt == 0u) {
+            if (!fallback_loaded) {
+                fallback_cnt = collect_global_vehicles_by_type(want_type, fallback_list, 256u);
+                fallback_loaded = true;
+            }
+            if (fallback_cnt == 0u) continue;
+            size_t fill = (fallback_cnt < cap) ? fallback_cnt : cap;
+            for (size_t i = 0; i < fill; ++i) cbeg[i] = fallback_list[i];
+            *(void***)(b + 0x18) = cbeg + fill;
+            *(size_t*)(b + 0x08) = 0;
+            ++fallback_buckets;
+            kept_total += fill;
+            continue;
+        }
+        if (match_cnt < n) {
+            size_t w = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (cbeg[i] && (fn_get_type(cbeg[i]) == want_type)) {
+                    cbeg[w++] = cbeg[i];
+                }
+            }
+            *(void***)(b + 0x18) = cbeg + w;
+            *(size_t*)(b + 0x08) = 0;
+            removed_total += (n - w);
+            kept_total    += w;
+        } else {
+            kept_total += n;
+        }
+    }
+    ENG_LOGI("AiVehicleType filter mode=%d: kept=%zu removed=%zu fallbackBuckets=%zu(pool=%zu)",
+             mode, kept_total, removed_total, fallback_buckets, fallback_cnt);
+}
+
 using FnCreateAIRacer = void*(*)(
     void* self, void* a1, void* a2, void* a3, void* a4, void* a5, void* a6);
 static FnCreateAIRacer orig_CreateAIRacer = nullptr;
@@ -4913,7 +5061,8 @@ static void select_visible_cohort_for_frame(void* level) {
         if(valid_pos(eye)) { g_inst_eye=*eye; g_inst_eye_valid=true; }
     }
     const Vec3f dref = fc_on ? cam_pos : *fpos;
-    const float fade_r2 = (float)ec.rail_fade_dist_m * (float)ec.rail_fade_dist_m;
+    const float max_fade_m = g_fade_lead_m + g_fade_cam_back_m + (float)ec.rail_fade_dist_m * g_fade_speed_scale;
+    const float fade_r2 = max_fade_m * max_fade_m;
     // A guaranteed fit avoids even the sector projection. If some slots
     // are parked, also check the actual live set before filling any bucket.
     const bool fits_all = fc_on && max_vis >= g_ai_count;
@@ -4985,7 +5134,7 @@ static void select_visible_cohort_for_frame(void* level) {
                         continue;
                     }
                     if (ec.rail_fade_enabled) {
-                        float target = compute_nocoll_fade_target(d2, ec);
+                        float target = compute_nocoll_fade_target(dx, dy, dz, d2, ec);
                         a.fade_alpha = step_nocoll_fade(prev_alpha, a.fade_nocoll, true, target,
                                                         g_fade_dt_sec, a.ever_visible != 0);
                         if (a.fade_alpha < 0.015f) {
@@ -4997,14 +5146,16 @@ static void select_visible_cohort_for_frame(void* level) {
                         a.fade_alpha  = 1.0f;
                         a.fade_nocoll = 0;
                         if (ec.rail_min_vis_m > 0) {
-                            float hyst_m  = (ec.rail_min_vis_m > 10) ? (float)(ec.rail_min_vis_m - 10) : 0.0f;
-                            float floor_m = a.ever_visible ? hyst_m : (float)ec.rail_min_vis_m;
-                            if (d2 < floor_m * floor_m) continue;
+                            float eff_d2  = compute_nocoll_eff_d2(dx, dy, dz, d2);
+                            float base_m  = (float)ec.rail_min_vis_m;
+                            float hyst_m  = (base_m > 10.0f) ? (base_m - 10.0f) : 0.0f;
+                            float floor_m = (a.ever_visible && g_fade_speed_scale <= 1.25f) ? hyst_m : base_m;
+                            if (eff_d2 < floor_m * floor_m) continue;
                         }
                     }
                 } else if (ec.rail_fade_enabled) {
                     bool invuln = (d2 <= fade_r2) && racer_is_invulnerable(a.racer);
-                    float target = invuln ? compute_nocoll_fade_target(d2, ec) : 1.0f;
+                    float target = invuln ? compute_nocoll_fade_target(dx, dy, dz, d2, ec) : 1.0f;
                     a.fade_alpha = step_nocoll_fade(prev_alpha, a.fade_nocoll, invuln, target,
                                                     g_fade_dt_sec, a.ever_visible != 0);
                     if (a.fade_alpha < 0.015f) {
@@ -6320,18 +6471,107 @@ static void prepare_frame_fade_state() {
     g_fade_last_ms = now_ms;
     void* focused = get_focused_racer();
     void* ref = focused ? focused : g_player_racer;
+    bool ref_changed = (ref != g_fade_ref_racer);
     g_fade_ref_racer = ref;
     a8fc::Vec3 fc_pos{};
     if (a8fc::get_freecam_pos(&fc_pos)) {
-        g_fade_ref_pos   = { fc_pos.x, fc_pos.y, fc_pos.z };
-        g_fade_ref_valid = true;
+        g_fade_ref_pos        = { fc_pos.x, fc_pos.y, fc_pos.z };
+        g_fade_ref_valid      = true;
+        g_fade_ref_prev_valid = false;
+        g_fade_ref_has_dir    = false;
+        g_fade_ref_spd_mps    = 0.0f;
+        g_fade_speed_scale    = 1.0f;
+        g_fade_lead_m         = 0.0f;
+        g_fade_cam_back_m     = 0.0f;
     } else {
         const Vec3f* rpos = entity_get_pos(ref);
         if (valid_pos(rpos)) {
-            g_fade_ref_pos   = *rpos;
-            g_fade_ref_valid = true;
+            Vec3f vel{0.f, 0.f, 0.f};
+            bool has_vel = false;
+            if (ref) {
+                void* veh  = *(void**)((char*)ref + 0x1b0);
+                void* body = veh ? *(void**)((char*)veh + 0x08) : nullptr;
+                a8cheat::Vec3f rv{0.f, 0.f, 0.f};
+                if (a8cheat::rb_get_vel(body, rv)) {
+                    vel = { rv.x, rv.y, rv.z };
+                    has_vel = true;
+                }
+            }
+            if (!has_vel && g_fade_ref_prev_valid && !ref_changed && g_fade_dt_sec > 0.002f) {
+                float ddx = rpos->x - g_fade_ref_prev_pos.x;
+                float ddy = rpos->y - g_fade_ref_prev_pos.y;
+                float ddz = rpos->z - g_fade_ref_prev_pos.z;
+                float dd2 = ddx * ddx + ddy * ddy + ddz * ddz;
+                if (dd2 < 250.0f * 250.0f) {
+                    float inv_dt = 1.0f / g_fade_dt_sec;
+                    vel = { ddx * inv_dt, ddy * inv_dt, ddz * inv_dt };
+                    has_vel = true;
+                }
+            }
+            g_fade_ref_pos        = *rpos;
+            g_fade_ref_prev_pos   = *rpos;
+            g_fade_ref_prev_valid = true;
+            g_fade_ref_valid      = true;
+
+            float raw_spd = has_vel ? sqrtf(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z) : 0.0f;
+            if (!isfinite(raw_spd) || raw_spd > 5000.0f) raw_spd = 0.0f;
+            if (ref_changed) {
+                g_fade_ref_spd_mps = raw_spd;
+            } else {
+                // Fast attack when accelerating, smooth release when braking so cars never pop in
+                float k = (raw_spd > g_fade_ref_spd_mps) ? 14.0f : 4.5f;
+                float blend = fminf(1.0f, g_fade_dt_sec * k);
+                g_fade_ref_spd_mps += (raw_spd - g_fade_ref_spd_mps) * blend;
+            }
+            if (has_vel && raw_spd > 8.0f) {
+                float inv = 1.0f / raw_spd;
+                g_fade_ref_dir     = { vel.x * inv, vel.y * inv, vel.z * inv };
+                g_fade_ref_has_dir = true;
+            } else if (raw_spd <= 3.0f) {
+                g_fade_ref_has_dir = false;
+            }
+            // Longitudinal fade stretch above ~288 km/h (80 m/s) + additive forward lane lead
+            // above ~144 km/h (40 m/s) so even 0m/10m settings clear your driving lane smoothly
+            // at 500..2500+ km/h while keeping adjacent lanes at exact slider density!
+            static constexpr float V_SCALE_BASE = 80.0f;
+            float sc = (g_fade_ref_spd_mps > V_SCALE_BASE) ? (g_fade_ref_spd_mps / V_SCALE_BASE) : 1.0f;
+            if (sc > 12.0f) sc = 12.0f;
+            g_fade_speed_scale = sc;
+
+            static constexpr float V_LEAD_START = 40.0f;
+            float lead = (g_fade_ref_spd_mps > V_LEAD_START) ? ((g_fade_ref_spd_mps - V_LEAD_START) * 0.25f) : 0.0f;
+            if (lead > 320.0f) lead = 320.0f;
+            g_fade_lead_m = lead;
+
+            // Cover chase-camera blind spot behind player car so passing cars never flash on the lens
+            float cam_back = 0.0f;
+            if (g_fade_ref_has_dir) {
+                void** rend_pp = *(void***)(g_base + OFF_GLOBAL_RENDERER_PP);
+                void* rend = rend_pp ? *rend_pp : nullptr;
+                void* cam = (rend && *(void***)rend) ? ((void*(*)(void*))(*(void***)rend)[0x88 / 8])(rend) : nullptr;
+                if (cam) {
+                    const auto* cp = (const Vec3f*)((const char*)cam + 0x20);
+                    if (valid_pos(cp)) {
+                        float cdx = cp->x - g_fade_ref_pos.x;
+                        float cdy = cp->y - g_fade_ref_pos.y;
+                        float cdz = cp->z - g_fade_ref_pos.z;
+                        float cd2 = cdx * cdx + cdy * cdy + cdz * cdz;
+                        if (cd2 > 1.0f && cd2 < 16.0f * 16.0f) {
+                            float back = -(cdx * g_fade_ref_dir.x + cdy * g_fade_ref_dir.y + cdz * g_fade_ref_dir.z);
+                            if (back > 0.5f) cam_back = fminf(back, 7.5f);
+                        }
+                    }
+                }
+            }
+            g_fade_cam_back_m = cam_back;
         } else {
-            g_fade_ref_valid = false;
+            g_fade_ref_valid      = false;
+            g_fade_ref_prev_valid = false;
+            g_fade_ref_has_dir    = false;
+            g_fade_ref_spd_mps    = 0.0f;
+            g_fade_speed_scale    = 1.0f;
+            g_fade_lead_m         = 0.0f;
+            g_fade_cam_back_m     = 0.0f;
         }
     }
 }
@@ -6499,7 +6739,7 @@ static void hook_RenderEntityQueue(void* level) {
                 if (ai_i >= 0) {
                     if (!g_ai[ai_i].selected_for_render || !g_ai[ai_i].visible_this_pass) continue;
                     ++g_in_queue;
-                    if (fn100 == car_rend_fn && InstancedCarRenderer::route(ai_i)) continue;
+                    if ((fn100 == car_rend_fn || fn100 == bike_rend_fn) && InstancedCarRenderer::route(ai_i)) continue;
                 }
             }
             ((void(*)(void*))fn100)(ent);
@@ -7423,6 +7663,16 @@ static inline void sync_bike_rider_hierarchy(void* vis) {
     if (!vis || *(uintptr_t*)vis != g_base + OFF_BIKE_VT) return;
     void* rider_mdl = *(void**)((char*)vis + 0x380);
     if (!rider_mdl) return;
+    // Always update the bike's full node hierarchy first so non-mesh attachment bones
+    // (bone_rider_attachment) are never left frozen by LOD-5 RigidWalk!
+    void* bike_mdl = *(void**)((char*)vis + 0x40);
+    if (bike_mdl) {
+        void* bike_root = *(void**)((char*)bike_mdl + 0x70);
+        if (bike_root && *(void**)((char*)bike_root + 0xd0)) {
+            ((void(*)(void*, void*))(g_base + OFF_MODEL_UPDATE_NODE_HIER))(bike_mdl, bike_root);
+            *(uint32_t*)((char*)bike_mdl + 0xa4) = *(uint32_t*)((char*)bike_mdl + 0xa0);
+        }
+    }
     void* rider_root = *(void**)((char*)rider_mdl + 0x70);
     if (!rider_root || !*(void**)((char*)rider_root + 0xd0)) return;
     ((void(*)(void*, void*))(g_base + OFF_MODEL_UPDATE_NODE_HIER))(rider_mdl, rider_root);
@@ -7513,8 +7763,11 @@ static void apply_rail_tween(void* vis, AiSlot& a) {
 
     Vec3f pos; Quat4f rot;
     rail_pose(a,pos,rot);
+    const bool keep_bike_bones = (*(uintptr_t*)vis == g_base + OFF_BIKE_VT) &&
+                                 (a.dist2 < 145.0f * 145.0f) &&
+                                 (*(void**)((char*)vis + 0x380) != nullptr);
     RigidWalk walk;
-    if (a.target_lod != 5 || !*((uint8_t*)model+0xc4) || !walk.collect(model, root)) {
+    if (keep_bike_bones || a.target_lod != 5 || !*((uint8_t*)model+0xc4) || !walk.collect(model, root)) {
         ((void(*)(void*, const Vec3f*, const Quat4f*, const Vec3f*))(g_base + OFF_NODE_SET_TRS))(
             root, &pos, &rot, &a.tween_scale);
         a.tween_applied_tick = g_sim_tick;
@@ -7546,6 +7799,8 @@ static void apply_rail_tween(void* vis, AiSlot& a) {
 
 static void sync_lod5_after_xform(void* vis, const AiSlot& a) {
     if (!vis || a.target_lod < 5) return;
+    if (*(uintptr_t*)vis == g_base + OFF_BIKE_VT && a.dist2 < 145.0f * 145.0f &&
+        *(void**)((char*)vis + 0x380) != nullptr) return;
     void* model = *(void**)((char*)vis + 0x40);
     if (!model || *((uint8_t*)model + 0xc4) == 0) return;
     uint32_t dirty_ver = *(uint32_t*)((char*)model + 0xa0);
@@ -7651,7 +7906,8 @@ static bool allow_render(void* vis, AiSlot& a) {
 }
 
 static float eval_entity_fade(EntityFadeState* tab, uint32_t cap, void* ent,
-                              bool cur_nocoll, float d2, const EngineConfig& ec) {
+                              bool cur_nocoll, float dx, float dy, float dz, float d2,
+                              const EngineConfig& ec) {
     uint32_t h = fade_ptr_hash(ent) & (cap - 1u);
     EntityFadeState* slot = nullptr;
     for (uint32_t i = 0; i < 16u; ++i) {
@@ -7663,7 +7919,7 @@ static float eval_entity_fade(EntityFadeState* tab, uint32_t cap, void* ent,
         if(!slot && uint32_t(g_fade_model_stamp-e.stamp)>4u) slot=&e;
     }
     if (!slot) {
-        return cur_nocoll ? compute_nocoll_fade_target(d2, ec) : 1.0f;
+        return cur_nocoll ? compute_nocoll_fade_target(dx, dy, dz, d2, ec) : 1.0f;
     }
     if (slot->entity == ent && slot->stamp == g_fade_model_stamp) {
         return slot->alpha;
@@ -7679,7 +7935,7 @@ static float eval_entity_fade(EntityFadeState* tab, uint32_t cap, void* ent,
         }
         return 1.0f;
     }
-    float target = cur_nocoll ? compute_nocoll_fade_target(d2, ec) : 1.0f;
+    float target = cur_nocoll ? compute_nocoll_fade_target(dx, dy, dz, d2, ec) : 1.0f;
     float alpha = step_nocoll_fade(prev_alpha, locked, cur_nocoll, target, g_fade_dt_sec, !is_new);
     if (alpha < 0.015f) alpha = 0.0f;
     slot->entity        = ent;
@@ -7695,10 +7951,13 @@ static float eval_small_racer_fade(void* racer) {
     if (racer == g_player_racer || racer == g_fade_ref_racer) return 1.0f;
     const Vec3f* pos = entity_get_pos(racer);
     if (!valid_pos(pos)) return 1.0f;
-    float d2 = distance2(*pos, g_fade_ref_pos);
-    float fade_m = (float)g_frame_ecfg.rail_fade_dist_m;
+    float dx = pos->x - g_fade_ref_pos.x;
+    float dy = pos->y - g_fade_ref_pos.y;
+    float dz = pos->z - g_fade_ref_pos.z;
+    float d2 = dx * dx + dy * dy + dz * dz;
+    float fade_m = g_fade_lead_m + g_fade_cam_back_m + (float)g_frame_ecfg.rail_fade_dist_m * g_fade_speed_scale;
     bool nocoll = !racer_is_physical(racer) || ((d2 <= fade_m * fade_m) && racer_is_invulnerable(racer));
-    return eval_entity_fade(g_small_fade_tab, SMALL_FADE_CAP, racer, nocoll, d2, g_frame_ecfg);
+    return eval_entity_fade(g_small_fade_tab, SMALL_FADE_CAP, racer, nocoll, dx, dy, dz, d2, g_frame_ecfg);
 }
 
 static void hook_BikeVisRender(void* vis, void* plane) {
@@ -7711,6 +7970,7 @@ static void hook_BikeVisRender(void* vis, void* plane) {
         int i = managed_idx(*(void**)((char*)vis + 0x1c8));
         if (i >= 0) {
             auto& a = g_ai[i];
+            if (a.vis_cached != vis) invalidate_visual(a);
             a.vis_cached = vis;
             if (!allow_render(vis, a)) return;
             // Temporarily null rider reflection model (+0x388, avoids per-frame heap alloc + full bone copy!)
@@ -8928,8 +9188,11 @@ static void hook_TrafficCarRender(void* car) {
         bool nocoll = (*(uint8_t*)((char*)car + 0xf4) == 0);
         const Vec3f* pos = entity_get_pos(car);
         if (valid_pos(pos)) {
-            float d2 = distance2(*pos, g_fade_ref_pos);
-            float alpha = eval_entity_fade(g_traf_fade_tab, TRAF_FADE_CAP, car, nocoll, d2, g_frame_ecfg);
+            float dx = pos->x - g_fade_ref_pos.x;
+            float dy = pos->y - g_fade_ref_pos.y;
+            float dz = pos->z - g_fade_ref_pos.z;
+            float d2 = dx * dx + dy * dy + dz * dz;
+            float alpha = eval_entity_fade(g_traf_fade_tab, TRAF_FADE_CAP, car, nocoll, dx, dy, dz, d2, g_frame_ecfg);
             if (alpha < 0.015f) {
                 *(uint8_t*)((char*)car + 0xf3) = 1; // keep traffic car alive while faded out
                 return;
@@ -9559,6 +9822,9 @@ static EngineHookStatus install_all(uintptr_t base) {
                              (void*)a8eng_hook_ai_name_pop, &a8eng_orig_ai_name_pop);
     st.createAI  = a8hook::install_hook((void*)(base + OFF_RACESETUP_CREATE_AI),
                                         (void*)hook_CreateAIRacer, (void**)&orig_CreateAIRacer);
+    bool aiPoolPop = a8hook::install_hook((void*)(base + OFF_AI_POOL_POPULATE),
+                                          (void*)hook_AiPoolPopulate, (void**)&orig_AiPoolPopulate);
+    ENG_LOGI("AiVehiclePool::Populate hook=%d", (int)aiPoolPop);
     bool soundBank = a8hook::install_hook((void*)(base + OFF_VIS_SOUND_BANK),
                                           (void*)hook_VisSoundBank, (void**)&orig_VisSoundBank);
     bool setDecal = a8hook::install_hook((void*)(base + OFF_CAR_VIS_SET_DECAL),

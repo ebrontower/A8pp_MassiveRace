@@ -21,6 +21,24 @@ struct Candidate {
 static Candidate candidates[MaxCars];
 static bool prepared;
 static_assert(MAX_TRACKED_AI<=int(MaxCars) && MaxParts>=MaxCars*4);
+static inline bool matches_inst_visual(const AiSlot& a,bool allow_near_bike=false,bool* out_bike=nullptr) {
+    if(!a.racer || !a.vis_cached) return false;
+    const uintptr_t rvt=at<uintptr_t>(a.racer,0);
+    if(rvt==g_base+0x27e1390) {
+        if(out_bike) *out_bike=false;
+        return at<void*>(a.racer,0x490)==a.vis_cached &&
+            at<void*>(a.vis_cached,0x1c8)==a.racer &&
+            at<uintptr_t>(a.vis_cached,0)==g_base+a8audit::CarVisualVT;
+    }
+    if(rvt==g_base+0x27e05f8) {
+        if(!allow_near_bike && a.dist2<140.0f*140.0f) return false;
+        if(out_bike) *out_bike=true;
+        return at<void*>(a.racer,0x4e8)==a.vis_cached &&
+            at<void*>(a.vis_cached,0x1c8)==a.racer &&
+            at<uintptr_t>(a.vis_cached,0)==g_base+OFF_BIKE_VT;
+    }
+    return false;
+}
 static bool available(const AiSlot& a,bool* nativePose=nullptr) {
     if(!a.selected_for_render || !a.visible_this_pass || !a.ever_visible ||
        !in_range(a.inst_dist2,minDist) || protected_racer(a.racer) || !a.vis_cached ||
@@ -31,8 +49,7 @@ static bool available(const AiSlot& a,bool* nativePose=nullptr) {
     if(nativePose) *nativePose=fullRate;
     if(fullRate ? (a.native_pose_tick!=g_sim_tick || !a.native_pose_model)
                 : (!g_frame_ecfg.vis_rail_tween || a.tween_valid!=2)) return false;
-    return at<uintptr_t>(a.racer,0)==g_base+0x27e1390 && at<void*>(a.racer,0x490)==a.vis_cached &&
-        at<void*>(a.vis_cached,0x1c8)==a.racer && at<uintptr_t>(a.vis_cached,0)==g_base+a8audit::CarVisualVT;
+    return matches_inst_visual(a,false);
 }
 // A generation is published only after a successful native/GL capture.
 // Cached rigid factors are proven byte-exact against the general path.
@@ -296,8 +313,8 @@ static void sync_back(AiSlot& a) {
     if(!a.instanced_last) return;
     a.instanced_last=false;
     auto* v=a.vis_cached;
-    if (!v || !entity_is_live(a.racer) || at<uintptr_t>(a.racer,0)!=g_base+0x27e1390 ||
-        at<void*>(a.racer,0x490)!=v || at<void*>(v,0x1c8)!=a.racer) { a.refresh_transform=true; return; }
+    bool is_bike=false;
+    if (!v || !entity_is_live(a.racer) || !matches_inst_visual(a,true,&is_bike)) { a.refresh_transform=true; return; }
     if(!protected_racer(a.racer) && !racer_is_physical(a.racer) && a.tween_valid==2 &&
        g_frame_ecfg.vis_rail_tween && visible_rail_div(a,g_frame_ecfg)>1 && !a.refresh_transform)
         apply_rail_tween(v,a);
@@ -311,6 +328,7 @@ static void sync_back(AiSlot& a) {
         ((void(*)(void*))(g_base+OFF_NODE_UPDATE_WORLD_MAT))(root);
     if(root && at<void*>(root,0xd0))
         ((void(*)(void*,void*))(g_base+OFF_MODEL_UPDATE_NODE_HIER))(m,root);
+    if(is_bike) sync_bike_rider_hierarchy(v);
 }
 static bool anyPrevious;
 static void release_previous(void* level) {
@@ -322,7 +340,8 @@ static void release_previous(void* level) {
 }
 static void prepare(void* level) {
     prepared=false;
-    const bool carVT=at<uintptr_t>((void*)g_base,0x27e1390+0x100)==g_base+OFF_CAR_ENTITY_RENDER;
+    const bool carVT=at<uintptr_t>((void*)g_base,0x27e1390+0x100)==g_base+OFF_CAR_ENTITY_RENDER &&
+        at<uintptr_t>((void*)g_base,0x27e05f8+0x100)==g_base+OFF_BIKE_ENTITY_RENDER;
     const bool ready=carVT && racerEnabled && armed && collecting && !st.finished && !st.planned &&
         !at<unsigned char>(level,0x173) && g_inst_eye_valid;
     if(!ready && racerEnabled && collecting && g_inst_eye_valid && !st.planned && !st.finished)
@@ -481,7 +500,9 @@ static void upload() {
             auto& a=g_ai[backup[j]];
             if(!a.racer) continue;
             sync_back(a);
-            ((void(*)(void*))(g_base+OFF_CAR_ENTITY_RENDER))(a.racer);
+            const uintptr_t rfn=(at<uintptr_t>(a.racer,0)==g_base+0x27e05f8)
+                ? (g_base+OFF_BIKE_ENTITY_RENDER) : (g_base+OFF_CAR_ENTITY_RENDER);
+            ((void(*)(void*))rfn)(a.racer);
         }
         st.planned=st.batches=0;
         abortFrame=true;

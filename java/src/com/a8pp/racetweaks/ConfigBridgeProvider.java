@@ -25,6 +25,7 @@ public final class ConfigBridgeProvider extends ContentProvider {
 
     public static final String METHOD_GET_ALL         = "get_all";
     public static final String METHOD_SET_ENGINE      = "set_engine";
+    public static final String METHOD_SET_RACE        = "set_race";
     public static final String METHOD_SET_PRESETS     = "set_presets";
     public static final String METHOD_SET_TIME_FROZEN   = "set_time_frozen";
     public static final String METHOD_SET_FREECAM_SPEED = "set_freecam_speed";
@@ -201,6 +202,32 @@ public final class ConfigBridgeProvider extends ContentProvider {
                 ed.commit();
                 notifyLiveListener();
             }
+            Bundle ok = new Bundle();
+            ok.putBoolean("ok", true);
+            return ok;
+        }
+
+        if (METHOD_SET_RACE.equals(method) && extras != null) {
+            long curTs = prefs.getLong(EngineConfigSchema.KEY_RACE_TS, 0L);
+            long inTs = extras.getLong(KEY_RACE_TS, 0L);
+            if (inTs <= curTs) {
+                inTs = Math.max(System.currentTimeMillis(), curTs + 1L);
+            }
+            SharedPreferences.Editor ed = prefs.edit();
+            ed.putInt(EngineConfigSchema.KEY_RACE_RACERS, Math.max(0, extras.getInt(KEY_RACE_RACERS, 0)));
+            ed.putInt(EngineConfigSchema.KEY_RACE_LAPS, Math.max(0, extras.getInt(KEY_RACE_LAPS, 0)));
+            ed.putInt(EngineConfigSchema.KEY_RACE_ELIM_MS, Math.max(0, extras.getInt(KEY_RACE_ELIM_MS, 0)));
+            ed.putInt(EngineConfigSchema.KEY_RACE_KD, Math.max(0, extras.getInt(KEY_RACE_KD, 0)));
+            ed.putInt(EngineConfigSchema.KEY_RACE_TRAFFIC, Math.max(0, extras.getInt(KEY_RACE_TRAFFIC, 0)));
+            ed.putLong(EngineConfigSchema.KEY_RACE_TS, inTs);
+            if (extras.containsKey("ai_vehicle_type")) {
+                int vt = extras.getInt("ai_vehicle_type", 0);
+                if (vt < 0) vt = 0;
+                if (vt > 2) vt = 2;
+                ed.putInt("ai_vehicle_type", vt);
+            }
+            ed.commit();
+            notifyLiveListener();
             Bundle ok = new Bundle();
             ok.putBoolean("ok", true);
             return ok;

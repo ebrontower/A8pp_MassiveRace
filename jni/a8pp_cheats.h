@@ -43,7 +43,13 @@ static constexpr uint64_t OFF_RADIO_MGR_START         = 0x011216f0; // RadioMana
 
 static constexpr uintptr_t OFF_ASPHALT_CAR_VT        = 0x02784368; // AsphaltCar primary vtable (+0x188 ClampMaxSpeed, +0x1d0 SetWheelForces)
 static constexpr uintptr_t OFF_ASPHALT_BIKE_VT       = 0x027802e8; // AsphaltBike primary vtable (+0x188 ClampMaxSpeed, +0x1d0 SetWheelForces)
-static constexpr uintptr_t OFF_BULLET_RB_VT          = 0x028779c0; // BulletRigidBody primary vtable (+0x158 SetGravity)
+static constexpr uintptr_t OFF_BULLET_RB_VT          = 0x028779c0; // BulletRigidBody primary vtable (+0x20 GetOrientation, +0xd8 ApplyCentralForce, +0x158 SetGravity)
+static constexpr uintptr_t OFF_CAR_AI_VT             = 0x0277bd60; // CarAI primary vtable (autopilot cruise target @ +0x24c/+0x250)
+static constexpr uintptr_t OFF_BIKE_AI_VT            = 0x0277bf30; // BikeAI primary vtable (+0xb8 ComputeThrottle 0x46cba0)
+static constexpr uint64_t  OFF_GLOBAL_PLAYER_CTRL    = 0x028e36d0; // PlayerController* (+0x20 autoPilotMode, +0x40 m_aiController)
+static constexpr uint64_t  OFF_QUAT_ROTATE_VEC       = 0x0042f3c4; // quat_rotate_vec(q, localVec, outWorldVec)
+static constexpr uint64_t  OFF_GLOBAL_FWD_AXIS_PTR   = 0x028c19f8; // Vec3f** unit forward axis (used by VehicleEntity nitro thrust @ 0x14ddbe4)
+static constexpr int32_t   TOP_SPEED_UNLIMITED       = 505;        // Rightmost slider sentinel for unlimited top speed
 static constexpr uint64_t  OFF_RTTI_VEHICLE_ENTITY   = 0x028e36d8; // RTTI type_info for VehicleEntity
 static constexpr uint64_t  OFF_GLOBAL_GAMELEVEL      = 0x028e32a8; // GameLevel*
 static constexpr uint64_t  OFF_GLOBAL_GARAGE_SCENE   = 0x028e7140; // GarageScene* (non-null in menu/garage)
@@ -57,7 +63,8 @@ static constexpr uintptr_t OFF_RACESETUP_GET_GM_FN   = 0x00afdf54; // RaceSetupB
 static constexpr uint64_t  OFF_RTTI_RACESETUP_SP     = 0x028e76d8; // RTTI type_info for RaceSetupSP
 static constexpr uint64_t  OFF_RTTI_RACESETUP_MP     = 0x028f2c38; // RTTI type_info for RaceSetupMPBase
 
-struct Vec3f { float x, y, z; };
+struct Vec3f  { float x, y, z; };
+struct Quat4f { float x, y, z, w; };
 
 struct TakedownInfo {
     uint32_t type;       // +0x00 (9 = ram takedown, 8 = slam)
@@ -96,6 +103,12 @@ static float         g_base_mass         = 0.0f;
 static int           g_base_wheel_count  = 0;
 static WheelSuspBase g_base_wheels[8]    = {};
 static float         g_applied_mass_scale = 1.0f;
+
+// Recorded vanilla CarAI autopilot cruise speed targets (+0x24c, +0x250) so scaling is 100% reversible
+static void*         g_ap_tracked_ai  = nullptr;
+static float         g_ap_base_spd0   = 0.0f;
+static float         g_ap_base_spd1   = 0.0f;
+static int32_t       g_ap_applied_pct = 100;
 
 static constexpr int HIT_CD_CAP = 32;
 static HitCooldown g_hit_cd[HIT_CD_CAP] = {};
@@ -159,10 +172,83 @@ static inline void rb_set_vel(void* body, const Vec3f& vel) {
     ((void(*)(void*, const Vec3f*))vt[0x90 / 8])(body, &vel);
 }
 
+static inline void call_x8_2(uintptr_t fn_addr, void* out_buf, const void* arg0, const void* arg1) {
+    register const void* x0 asm("x0") = arg0;
+    register const void* x1 asm("x1") = arg1;
+    register void*       x8 asm("x8") = out_buf;
+    register uintptr_t  x16 asm("x16") = fn_addr;
+    asm volatile("blr x16"
+                 : "+r"(x0), "+r"(x1), "+r"(x8)
+                 : "r"(x16)
+                 : "x2", "x3", "x4", "x5", "x6", "x7", "x9", "x10", "x11",
+                   "x12", "x13", "x14", "x15", "x17", "x30",
+                   "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                   "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+                   "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+                   "cc", "memory");
+}
+
 static inline void rb_apply_impulse(void* body, const Vec3f& imp, const Vec3f& rel) {
     if (!is_bullet_rigid_body(body) || !isfinite(imp.x) || !isfinite(imp.y) || !isfinite(imp.z)) return;
     void** vt = *(void***)body;
     ((void(*)(void*, const Vec3f*, const Vec3f*))vt[0xc8 / 8])(body, &imp, &rel);
+}
+
+static inline void rb_apply_central_force(void* body, const Vec3f& force) {
+    if (!is_bullet_rigid_body(body) || !isfinite(force.x) || !isfinite(force.y) || !isfinite(force.z)) return;
+    void** vt = *(void***)body;
+    ((void(*)(void*, const Vec3f*))vt[0xd8 / 8])(body, &force);
+}
+
+static inline bool rb_get_forward(void* body, Vec3f& out) {
+    if (!is_bullet_rigid_body(body) || !g_base) return false;
+    Quat4f q{0.f, 0.f, 0.f, 1.f};
+    void** vt = *(void***)body;
+    call_x8_1((uintptr_t)vt[0x20 / 8], &q, body);
+    if (!isfinite(q.x) || !isfinite(q.y) || !isfinite(q.z) || !isfinite(q.w)) return false;
+    const Vec3f* fwd_local = *(const Vec3f**)(g_base + OFF_GLOBAL_FWD_AXIS_PTR);
+    if (!fwd_local) return false;
+    call_x8_2(g_base + OFF_QUAT_ROTATE_VEC, &out, &q, fwd_local);
+    if (!isfinite(out.x) || !isfinite(out.y) || !isfinite(out.z)) return false;
+    float len = sqrtf(out.x * out.x + out.y * out.y + out.z * out.z);
+    if (len < 1e-4f) return false;
+    out.x /= len; out.y /= len; out.z /= len;
+    return true;
+}
+
+static inline bool veh_any_wheel_grounded(void* veh) {
+    if (!veh) return false;
+    uintptr_t wbeg = *(uintptr_t*)((char*)veh + 0xa0);
+    uintptr_t wend = *(uintptr_t*)((char*)veh + 0xa8);
+    if (!wbeg || wend <= wbeg) return false;
+    size_t n = (wend - wbeg) >> 3;
+    if (n > 8) n = 8;
+    void** warr = (void**)wbeg;
+    for (size_t i = 0; i < n; ++i) {
+        char* w = (char*)warr[i];
+        if (w && *(void**)(w + 0x50) != nullptr) return true;
+    }
+    return false;
+}
+
+static inline float veh_get_wheel_radius(void* veh) {
+    if (!veh) return 0.34f;
+    uintptr_t wbeg = *(uintptr_t*)((char*)veh + 0xa0);
+    uintptr_t wend = *(uintptr_t*)((char*)veh + 0xa8);
+    if (!wbeg || wend <= wbeg) return 0.34f;
+    char* w0 = *(char**)wbeg;
+    if (!w0) return 0.34f;
+    float r = *(float*)(w0 + 0xd8);
+    if (!isfinite(r) || r < 0.20f) return 0.20f;
+    if (r > 0.70f) return 0.70f;
+    return r;
+}
+
+static inline bool veh_is_drifting(void* veh) {
+    if (!veh) return false;
+    void* drift = *(void**)((char*)veh + 0x958);
+    if (!drift) return false;
+    return (*((uint8_t*)drift + 0x50) != 0) || (*((uint8_t*)drift + 0x28) != 0);
 }
 
 static inline void* cast_to_vehicle_entity(void* obj) {
@@ -237,6 +323,60 @@ static void restore_player_mass_and_suspension() {
     CHT_LOGI("Restored vanilla player mass & suspension (non-SP gate)");
 }
 
+static void restore_autopilot_speed_target() {
+    if (!g_base || !g_ap_tracked_ai || g_ap_applied_pct == 100 || g_ap_base_spd0 <= 1.0f) return;
+    void* pctrl = *(void**)(g_base + OFF_GLOBAL_PLAYER_CTRL);
+    void* ai = pctrl ? *(void**)((char*)pctrl + 0x40) : nullptr;
+    if (ai && ai == g_ap_tracked_ai && *(uintptr_t*)ai == (g_base + OFF_CAR_AI_VT)) {
+        *(float*)((char*)ai + 0x24c) = g_ap_base_spd0;
+        *(float*)((char*)ai + 0x250) = g_ap_base_spd1;
+    }
+    g_ap_applied_pct = 100;
+}
+
+static void sync_autopilot_speed_target(const EngineConfig& ec) {
+    if (!g_base) return;
+    void* pctrl = *(void**)(g_base + OFF_GLOBAL_PLAYER_CTRL);
+    if (!pctrl) return;
+    void* ai = *(void**)((char*)pctrl + 0x40);
+    if (!ai || *(uintptr_t*)ai != (g_base + OFF_CAR_AI_VT)) return;
+
+    if (g_ap_tracked_ai != ai) {
+        float s0 = *(float*)((char*)ai + 0x24c);
+        float s1 = *(float*)((char*)ai + 0x250);
+        if (!isfinite(s0) || s0 < 10.0f || s0 > 5000.0f) return;
+        if (!isfinite(s1) || s1 < 10.0f || s1 > 5000.0f) s1 = s0;
+        g_ap_tracked_ai  = ai;
+        g_ap_base_spd0   = s0;
+        g_ap_base_spd1   = s1;
+        g_ap_applied_pct = 100;
+    }
+
+    uint32_t ap_mode = *(uint32_t*)((char*)pctrl + 0x20);
+    if (ap_mode == 1u && ec.cheat_top_speed_pct != 100) {
+        if (ec.cheat_top_speed_pct >= TOP_SPEED_UNLIMITED) {
+            *(float*)((char*)ai + 0x24c) = 999999.0f;
+            *(float*)((char*)ai + 0x250) = 999999.0f;
+        } else {
+            float scale = (float)ec.cheat_top_speed_pct * 0.01f;
+            float veh_cap = g_player_veh ? *(float*)((char*)g_player_veh + 0x310) : 0.0f;
+            if (scale > 1.0f && isfinite(veh_cap) && veh_cap > 20.0f) {
+                float target = fmaxf(g_ap_base_spd0, veh_cap) * scale;
+                *(float*)((char*)ai + 0x24c) = target;
+                *(float*)((char*)ai + 0x250) = target;
+            } else {
+                *(float*)((char*)ai + 0x24c) = fmaxf(15.0f, g_ap_base_spd0 * scale);
+                *(float*)((char*)ai + 0x250) = fmaxf(15.0f, g_ap_base_spd1 * scale);
+            }
+        }
+        g_ap_applied_pct = ec.cheat_top_speed_pct;
+    } else if (g_ap_applied_pct != 100) {
+        *(float*)((char*)ai + 0x24c) = g_ap_base_spd0;
+        *(float*)((char*)ai + 0x250) = g_ap_base_spd1;
+        g_ap_applied_pct = 100;
+    }
+}
+
 static bool refresh_singleplayer_gate(void* level = nullptr) {
     if (!g_base) {
         __atomic_store_n(&g_sp_allowed, 0, __ATOMIC_RELEASE);
@@ -257,6 +397,7 @@ static bool refresh_singleplayer_gate(void* level = nullptr) {
     __atomic_store_n(&g_sp_allowed, ok ? 1 : 0, __ATOMIC_RELEASE);
     if (!ok) {
         restore_player_mass_and_suspension();
+        restore_autopilot_speed_target();
         g_player_racer = nullptr;
         g_player_veh   = nullptr;
         g_player_body  = nullptr;
@@ -280,6 +421,7 @@ static void reset(bool restart = false) {
         // re-capture already-scaled mass/suspension and double-multiply on restart!
         // Setting g_applied_mass_scale = -1 forces a clean re-sync from true baseline.
         g_applied_mass_scale = -1.0f;
+        g_ap_applied_pct     = -1;
         return;
     }
     __atomic_store_n(&g_sp_allowed, 0, __ATOMIC_RELEASE);
@@ -293,6 +435,10 @@ static void reset(bool restart = false) {
     g_base_mass          = 0.0f;
     g_base_wheel_count   = 0;
     g_applied_mass_scale = 1.0f;
+    g_ap_tracked_ai      = nullptr;
+    g_ap_base_spd0       = 0.0f;
+    g_ap_base_spd1       = 0.0f;
+    g_ap_applied_pct     = 100;
     memset(g_base_wheels, 0, sizeof(g_base_wheels));
 }
 
@@ -415,6 +561,7 @@ static void on_tick(void* player_racer, uint32_t /*dt_ms*/) {
 
     EngineConfig ec = ecfg_snapshot();
     sync_player_mass_and_suspension(ec);
+    sync_autopilot_speed_target(ec);
 
     // Extra safety: if God Mode is enabled, keep pending crash flags clear on player
     if (ec.cheat_god_mode) {
@@ -614,8 +761,12 @@ static void hook_OnCollision(void* racer, void* colInfo) {
 
 // ============================================================================
 // Hook 5: AsphaltCar & AsphaltBike SetWheelForces (vt +0x1D0)
-//  Compensates engine/brake torque by mass_scale so F = m*a stays identical at ANY
-//  weight (10%..5000%), AND applies cheat_accel_pct!
+//  - Compensates engine/brake torque by mass_scale so F = m*a stays identical at ANY
+//    weight (10%..5000%).
+//  - Handling-safe cheat_accel_pct (>100%): keeps tire engineTorque & brakes at vanilla
+//    (mass-compensated only) so tire friction circle, steering grip & drift stability are
+//    NEVER corrupted, and applies the extra (a_scale - 1.0) forward thrust cleanly via
+//    BulletRigidBody::ApplyCentralForce (zero yaw torque, zero spin-out on drift)!
 // ============================================================================
 using FnSetWheelForces = void(*)(void* veh, float spinVel, float engineTorque, float frontBrake, float rearBrake);
 static FnSetWheelForces orig_CarSetWheelForces  = nullptr;
@@ -625,19 +776,68 @@ static inline void scale_wheel_forces(void* veh, float& engineTorque, float& fro
     if (!veh || !is_singleplayer_allowed()) return;
     EngineConfig ec = ecfg_snapshot();
     if (veh == g_player_veh) {
+        float orig_torque = engineTorque;
+        float cur_m = 0.0f;
         float m_scale = (g_applied_mass_scale > 0.0f) ? g_applied_mass_scale : 1.0f;
-        if (g_base_mass > 50.0f && is_bullet_rigid_body(g_player_body)) {
-            float cur_m = rb_get_mass(g_player_body);
-            if (isfinite(cur_m) && cur_m > 10.0f) {
+        if (is_bullet_rigid_body(g_player_body)) {
+            cur_m = rb_get_mass(g_player_body);
+            if (g_base_mass > 50.0f && isfinite(cur_m) && cur_m > 10.0f) {
                 m_scale = cur_m / g_base_mass;
             }
         }
         float a_scale = (float)ec.cheat_accel_pct * 0.01f;
-        float total   = m_scale * a_scale;
-        if (fabsf(total - 1.0f) > 0.001f) {
-            engineTorque *= total;
-            frontBrake   *= total;
-            rearBrake    *= total;
+
+        // Brakes ONLY get mass compensation - never multiply brake force by accel_pct!
+        if (fabsf(m_scale - 1.0f) > 0.001f) {
+            frontBrake *= m_scale;
+            rearBrake  *= m_scale;
+        }
+
+        if (a_scale < 0.999f) {
+            // Reduced acceleration (<100%): cleanly scale wheel torque down
+            engineTorque *= (m_scale * a_scale);
+        } else {
+            // Vanilla or boosted acceleration (>=100%): keep wheel torque at vanilla * m_scale
+            // so steering grip & drift balance remain 100% intact!
+            if (fabsf(m_scale - 1.0f) > 0.001f) {
+                engineTorque *= m_scale;
+            }
+            // Apply extra (a_scale - 1.0) thrust through center of mass (zero yaw torque)
+            if (a_scale > 1.001f && orig_torque > 1.0f && cur_m > 10.0f && veh_any_wheel_grounded(veh)) {
+                float throttle = *(float*)((char*)veh + 0x14c);
+                float brake    = *(float*)((char*)veh + 0x77c);
+                if (throttle > 0.05f && brake <= 0.05f) {
+                    float wheel_r = veh_get_wheel_radius(veh);
+                    float f_extra = (orig_torque / wheel_r) * m_scale * (a_scale - 1.0f);
+                    float f_cap   = cur_m * 85.0f;
+                    if (f_extra > f_cap) f_extra = f_cap;
+
+                    Vec3f fwd{0.f, 0.f, 0.f};
+                    if (f_extra > 1.0f && rb_get_forward(g_player_body, fwd)) {
+                        Vec3f dir = fwd;
+                        if (veh_is_drifting(veh)) {
+                            // During drift, push mainly along travel velocity to preserve slip angle
+                            // and smoothly damp extra thrust so the car never spins or hooks inward.
+                            f_extra *= 0.65f;
+                            Vec3f vel{0.f, 0.f, 0.f};
+                            if (rb_get_vel(g_player_body, vel)) {
+                                float spd = sqrtf(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z);
+                                if (spd > 4.0f) {
+                                    float bx = (vel.x / spd) * 0.75f + fwd.x * 0.25f;
+                                    float by = (vel.y / spd) * 0.75f + fwd.y * 0.25f;
+                                    float bz = (vel.z / spd) * 0.75f + fwd.z * 0.25f;
+                                    float bl = sqrtf(bx * bx + by * by + bz * bz);
+                                    if (bl > 1e-4f) {
+                                        dir.x = bx / bl; dir.y = by / bl; dir.z = bz / bl;
+                                    }
+                                }
+                            }
+                        }
+                        Vec3f force{ dir.x * f_extra, dir.y * f_extra, dir.z * f_extra };
+                        rb_apply_central_force(g_player_body, force);
+                    }
+                }
+            }
         }
     } else if (ec.cheat_ai_speed_pct > 100) {
         float ai_mul = fminf((float)ec.cheat_ai_speed_pct * 0.01f, 5.0f);
@@ -673,7 +873,11 @@ static float hook_GetNitroTorqueDelta(void* nitro) {
                 m_scale = cur_m / g_base_mass;
             }
         }
-        float total = m_scale * ((float)ec.cheat_accel_pct * 0.01f);
+        float a_scale = (float)ec.cheat_accel_pct * 0.01f;
+        if (a_scale > 1.0f && veh_is_drifting(g_player_veh)) {
+            a_scale = 1.0f + (a_scale - 1.0f) * 0.65f;
+        }
+        float total = m_scale * a_scale;
         if (fabsf(total - 1.0f) > 0.001f) {
             val *= total;
         }
@@ -703,25 +907,27 @@ static void handle_clamp_max_speed(void* veh, FnClampMaxSpeed orig_fn) {
             orig_fn(veh);
             return;
         }
+        const bool unlimited = (ec.cheat_top_speed_pct >= TOP_SPEED_UNLIMITED);
         float orig_cap = *(float*)((char*)veh + 0x310);
-        float scale    = (float)ec.cheat_top_speed_pct * 0.01f;
-        float new_cap  = orig_cap * scale;
-        if (new_cap < 15.0f) new_cap = 15.0f;
+        float scale    = unlimited ? 5.5f : ((float)ec.cheat_top_speed_pct * 0.01f);
+        float new_cap  = unlimited ? 999999.0f : fmaxf(15.0f, orig_cap * scale);
 
-        // Smooth overdrive assist when pushing past vanilla redline (>100% top speed)
-        if (scale > 1.0f && g_player_body) {
+        // Smooth overdrive assist when pushing past vanilla redline (>100% or Unlimited)
+        // Grounded check prevents boosting upward velocity into orbit off ramps!
+        if ((unlimited || scale > 1.0f) && g_player_body && veh_any_wheel_grounded(veh)) {
             float throttle = *(float*)((char*)veh + 0x14c);
             float brake    = *(float*)((char*)veh + 0x77c);
             if (throttle > 0.1f && brake <= 0.05f) {
                 Vec3f vel{0.f, 0.f, 0.f};
                 if (rb_get_vel(g_player_body, vel)) {
                     float spd = sqrtf(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z);
-                    float cap_mps  = new_cap * (1.0f / 3.6f);
+                    float cap_mps  = unlimited ? 20000.0f : (new_cap * (1.0f / 3.6f));
                     float base_mps = orig_cap * (1.0f / 3.6f);
                     if (spd > 6.0f && spd < cap_mps && spd > base_mps * 0.55f) {
                         float acc_mul = (float)ec.cheat_accel_pct * 0.01f;
                         // Smooth per-tick delta-v (60Hz fixed step) scaled by excess speed target
-                        float dv = (0.30f + 0.55f * (scale - 1.0f)) * fminf(acc_mul, 3.0f);
+                        float dv = (0.30f + 0.55f * (scale - 1.0f)) * fminf(acc_mul, 5.0f);
+                        if (veh_is_drifting(veh)) dv *= 0.60f;
                         float target_spd = fminf(spd + dv, cap_mps);
                         float ratio = target_spd / spd;
                         vel.x *= ratio;
@@ -785,6 +991,43 @@ static void hook_CarClampMaxSpeed(void* veh) {
 
 static void hook_BikeClampMaxSpeed(void* veh) {
     handle_clamp_max_speed(veh, orig_BikeClampMaxSpeed);
+}
+
+// ============================================================================
+// Hook 7b: BikeAI::ComputeThrottle (vt 0x0277BF30 + 0xB8 -> 0x46CBA0)
+//  Allows Bike Autopilot to hold full throttle past vanilla top speed when
+//  cheat_top_speed_pct > 100% (or Unlimited), strictly for player bike only.
+// ============================================================================
+using FnBikeAIComputeThrottle = float(*)(void* ai);
+static FnBikeAIComputeThrottle orig_BikeAIComputeThrottle = nullptr;
+
+static float hook_BikeAIComputeThrottle(void* ai) {
+    float t = orig_BikeAIComputeThrottle ? orig_BikeAIComputeThrottle(ai) : 0.0f;
+    if (!is_singleplayer_allowed() || !ai || !g_player_racer || !g_player_veh) return t;
+    void* racer = *(void**)((char*)ai + 0x38);
+    if (racer != g_player_racer) return t;
+
+    EngineConfig ec = ecfg_snapshot();
+    if (ec.cheat_top_speed_pct <= 100) return t;
+
+    if (*((uint8_t*)ai + 0x7a) != 0 && *(void***)racer) {
+        auto fn_set_cap = (void(*)(void*, float))(*(void***)racer)[0x1d8 / 8];
+        if (fn_set_cap) fn_set_cap(racer, 1.0f);
+    }
+
+    if (t >= 0.0f && g_player_body) {
+        bool unlimited = (ec.cheat_top_speed_pct >= TOP_SPEED_UNLIMITED);
+        float orig_cap = *(float*)((char*)g_player_veh + 0x310);
+        float target_cap = unlimited ? 999999.0f : (orig_cap * ((float)ec.cheat_top_speed_pct * 0.01f));
+        Vec3f vel{0.f, 0.f, 0.f};
+        if (rb_get_vel(g_player_body, vel)) {
+            float spd_kmh = sqrtf(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z) * 3.6f;
+            if (spd_kmh < target_cap) {
+                return 1.0f;
+            }
+        }
+    }
+    return t;
 }
 
 // ============================================================================
@@ -989,6 +1232,7 @@ struct CheatHookStatus {
     bool nitroTorque;
     bool wheelForces;
     bool clampSpeed;
+    bool bikeAp;
     bool gravity;
     bool skipCin;
     bool skipCd;
@@ -1022,6 +1266,9 @@ static CheatHookStatus install_all(uintptr_t base) {
                                             (void*)hook_BikeClampMaxSpeed,  (void**)&orig_BikeClampMaxSpeed);
     st.clampSpeed = spCar && spBike;
 
+    st.bikeAp = a8hook::patch_vtable_slot(base + OFF_BIKE_AI_VT, 0xb8,
+                                          (void*)hook_BikeAIComputeThrottle, (void**)&orig_BikeAIComputeThrottle);
+
     st.gravity = a8hook::patch_vtable_slot(base + OFF_BULLET_RB_VT, 0x158,
                                            (void*)hook_SetGravity, (void**)&orig_SetGravity);
 
@@ -1030,11 +1277,11 @@ static CheatHookStatus install_all(uintptr_t base) {
     st.skipCd  = a8hook::install_hook((void*)(base + OFF_START_SEQ_SP_UPDATE),
                                       (void*)hook_StartSeqUpdate, (void**)&orig_StartSeqUpdate);
 
-    CHT_LOGI("Cheat hooks ready: wreck=%d td=%d col=%d nitro=%d nTrq=%d wheel=%d(%d/%d) spd=%d(%d/%d) grav=%d skipCin=%d skipCd=%d",
+    CHT_LOGI("Cheat hooks ready: wreck=%d td=%d col=%d nitro=%d nTrq=%d wheel=%d(%d/%d) spd=%d(%d/%d) bikeAp=%d grav=%d skipCin=%d skipCd=%d",
              (int)st.setWrecked, (int)st.applyTakedown, (int)st.onCollision,
              (int)st.nitroUpdate, (int)st.nitroTorque,
              (int)st.wheelForces, (int)wfCar, (int)wfBike,
-             (int)st.clampSpeed, (int)spCar, (int)spBike, (int)st.gravity,
+             (int)st.clampSpeed, (int)spCar, (int)spBike, (int)st.bikeAp, (int)st.gravity,
              (int)st.skipCin, (int)st.skipCd);
     return st;
 }

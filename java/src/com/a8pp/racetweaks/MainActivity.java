@@ -190,6 +190,7 @@ public final class MainActivity extends Activity {
         TextView valuePill;
         SeekBar seekBar;
         Switch toggle;
+        TextView[] choiceChips;
         boolean suppressCallback;
 
         ParamRowHolder(EngineConfigSchema.ParamDef def, CategoryCardHolder card) {
@@ -622,6 +623,23 @@ public final class MainActivity extends Activity {
             act.enforceCoupledBounds(holder.def.index);
             act.saveEngineToPrefs(true);
             act.onEngineParamEdited(holder.def.index);
+        }
+    }
+
+    private static final class ParamChoiceClick implements View.OnClickListener {
+        private final MainActivity act;
+        private final ParamRowHolder holder;
+        private final int val;
+        ParamChoiceClick(MainActivity act, ParamRowHolder holder, int val) {
+            this.act = act; this.holder = holder; this.val = val;
+        }
+        @Override public void onClick(View v) {
+            if (holder.suppressCallback) return;
+            int idx = holder.def.index;
+            act.mEngineVals[idx] = val;
+            act.refreshSingleParamView(idx);
+            act.saveEngineToPrefs(true);
+            act.onEngineParamEdited(idx);
         }
     }
 
@@ -1583,6 +1601,9 @@ public final class MainActivity extends Activity {
             } else if (tabKey == TAB_RACE) {
                 mRaceCard = buildQuickRaceCard(true);
                 pageContent.addView(mRaceCard.cardRoot);
+                CategoryCardHolder raceRuleCard = buildEngineCategoryCard(EngineConfigSchema.CAT_RACE, true);
+                mCategoryCards.add(raceRuleCard);
+                pageContent.addView(raceRuleCard.cardRoot);
             } else {
                 CategoryCardHolder card = buildEngineCategoryCard(tabKey, true);
                 mCategoryCards.add(card);
@@ -1678,7 +1699,16 @@ public final class MainActivity extends Activity {
             for (int f = 0; f < 5; ++f) {
                 if (isRaceFieldModified(f)) return 2;
             }
-            return 0;
+            int rState = 0;
+            for (int i = 0; i < EngineConfigSchema.PARAMS.length; ++i) {
+                EngineConfigSchema.ParamDef def = EngineConfigSchema.PARAMS[i];
+                if (def.category != EngineConfigSchema.CAT_RACE) continue;
+                if (isParamModified(def.index)) {
+                    if (def.requiresRestart) return 2;
+                    rState = 1;
+                }
+            }
+            return rState;
         }
         int state = 0;
         for (int i = 0; i < EngineConfigSchema.PARAMS.length; ++i) {
@@ -2738,22 +2768,50 @@ public final class MainActivity extends Activity {
             top.addView(pill);
             row.addView(top);
 
-            SeekBar sb = new SeekBar(this);
-            int maxSteps = Math.max(1, (def.maxVal - def.minVal) / Math.max(1, def.step));
-            sb.setMax(maxSteps);
-            sb.setProgress(valueToProgress(def, mEngineVals[def.index]));
-            if (Build.VERSION.SDK_INT >= 21) {
-                int accent = def.experimental ? COL_AMBER : COL_CYAN;
-                sb.setProgressTintList(ColorStateList.valueOf(accent));
-                sb.setThumbTintList(ColorStateList.valueOf(accent));
-                sb.setProgressBackgroundTintList(ColorStateList.valueOf(def.experimental ? 0xFF473114 : 0xFF283A57));
+            if (def.index == 78) {
+                String[] labels = mIsEn
+                    ? new String[]{"All", "Cars Only", "Bikes Only"}
+                    : new String[]{"全部", "仅汽车", "仅摩托"};
+                LinearLayout chipRow = new LinearLayout(this);
+                chipRow.setOrientation(LinearLayout.HORIZONTAL);
+                holder.choiceChips = new TextView[labels.length];
+                for (int ci = 0; ci < labels.length; ++ci) {
+                    TextView chip = new TextView(this);
+                    chip.setText(labels[ci]);
+                    chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                    chip.setTypeface(Typeface.DEFAULT_BOLD);
+                    chip.setGravity(Gravity.CENTER);
+                    chip.setPadding(dp(12), dp(6), dp(12), dp(6));
+                    chip.setOnClickListener(new ParamChoiceClick(this, holder, ci));
+                    LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                    if (ci > 0) cLp.leftMargin = dp(6);
+                    chipRow.addView(chip, cLp);
+                    holder.choiceChips[ci] = chip;
+                }
+                LinearLayout.LayoutParams crLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                crLp.topMargin = dp(8);
+                row.addView(chipRow, crLp);
+                updateParamChoiceChips(holder, mEngineVals[def.index]);
+            } else {
+                SeekBar sb = new SeekBar(this);
+                int maxSteps = Math.max(1, (def.maxVal - def.minVal) / Math.max(1, def.step));
+                sb.setMax(maxSteps);
+                sb.setProgress(valueToProgress(def, mEngineVals[def.index]));
+                if (Build.VERSION.SDK_INT >= 21) {
+                    int accent = def.experimental ? COL_AMBER : COL_CYAN;
+                    sb.setProgressTintList(ColorStateList.valueOf(accent));
+                    sb.setThumbTintList(ColorStateList.valueOf(accent));
+                    sb.setProgressBackgroundTintList(ColorStateList.valueOf(def.experimental ? 0xFF473114 : 0xFF283A57));
+                }
+                sb.setOnSeekBarChangeListener(new ParamSeekListener(this, holder));
+                holder.seekBar = sb;
+                LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                sbLp.topMargin = dp(6);
+                row.addView(sb, sbLp);
             }
-            sb.setOnSeekBarChangeListener(new ParamSeekListener(this, holder));
-            holder.seekBar = sb;
-            LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            sbLp.topMargin = dp(6);
-            row.addView(sb, sbLp);
         }
 
         updateParamRowStyle(holder);
@@ -2930,6 +2988,17 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void updateParamChoiceChips(ParamRowHolder h, int val) {
+        if (h == null || h.choiceChips == null) return;
+        for (int ci = 0; ci < h.choiceChips.length; ++ci) {
+            TextView chip = h.choiceChips[ci];
+            if (chip == null) continue;
+            boolean sel = (val == ci);
+            chip.setTextColor(sel ? 0xFFFFB066 : COL_TEXT_SEC);
+            chip.setBackground(roundRect(sel ? 0xFF33180A : 0xFF0E1A2B, sel ? 0xFFFF8C2E : 0xFF22344F, 1, 8));
+        }
+    }
+
     private void refreshSingleParamView(int paramIndex) {
         for (int i = 0; i < mParamRows.size(); ++i) {
             ParamRowHolder h = mParamRows.get(i);
@@ -2940,6 +3009,7 @@ public final class MainActivity extends Activity {
                 } else {
                     if (h.valuePill != null) h.valuePill.setText(formatParamValue(h.def, mEngineVals[paramIndex]));
                     if (h.seekBar != null) h.seekBar.setProgress(valueToProgress(h.def, mEngineVals[paramIndex]));
+                    updateParamChoiceChips(h, mEngineVals[paramIndex]);
                 }
                 h.suppressCallback = false;
                 updateParamRowStyle(h);
@@ -2958,6 +3028,7 @@ public final class MainActivity extends Activity {
             } else {
                 if (h.valuePill != null) h.valuePill.setText(formatParamValue(h.def, val));
                 if (h.seekBar != null) h.seekBar.setProgress(valueToProgress(h.def, val));
+                updateParamChoiceChips(h, val);
             }
             h.suppressCallback = false;
             updateParamRowStyle(h);
@@ -2968,6 +3039,13 @@ public final class MainActivity extends Activity {
 
     private void showParamNumberDialog(ParamRowHolder holder) {
         EngineConfigSchema.ParamDef def = holder.def;
+        if (def.index == 78) {
+            mEngineVals[78] = (mEngineVals[78] + 1) % 3;
+            refreshSingleParamView(78);
+            saveEngineToPrefs(true);
+            onEngineParamEdited(78);
+            return;
+        }
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(18), dp(12), dp(18), dp(6));
@@ -2975,9 +3053,15 @@ public final class MainActivity extends Activity {
         TextView hint = new TextView(this);
         String unit = def.getUnit(mIsEn);
         String unitSuffix = unit.isEmpty() ? "" : (" " + unit);
-        hint.setText(tr(
-            "有效范围：" + def.minVal + " ~ " + def.maxVal + unitSuffix + "（默认 " + def.defVal + "）",
-            "Valid range: " + def.minVal + " ~ " + def.maxVal + unitSuffix + " (Default " + def.defVal + ")"));
+        if (def.index == 62) {
+            hint.setText(tr(
+                "有效范围：50 ~ 500 %，输入 505 = ∞（完全不限速）（默认 100）",
+                "Valid range: 50 ~ 500 %, enter 505 = ∞ (Unlimited) (Default 100)"));
+        } else {
+            hint.setText(tr(
+                "有效范围：" + def.minVal + " ~ " + def.maxVal + unitSuffix + "（默认 " + def.defVal + "）",
+                "Valid range: " + def.minVal + " ~ " + def.maxVal + unitSuffix + " (Default " + def.defVal + ")"));
+        }
         hint.setTextColor(COL_TEXT_SEC);
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         box.addView(hint);
