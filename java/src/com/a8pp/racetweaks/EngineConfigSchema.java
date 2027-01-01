@@ -14,8 +14,9 @@ public final class EngineConfigSchema {
     public static final String GAME_CFG_DIR         = "/sdcard/Android/data/com.gameloft.asphalt8plusplus/files";
     public static final String GAME_RACE_CFG        = GAME_CFG_DIR + "/a8pp_racetweaks.cfg";
     public static final String GAME_ENGINE_CFG      = GAME_CFG_DIR + "/a8pp_engine.cfg";
+    public static final String GAME_PRESETS_SYNC    = GAME_CFG_DIR + "/a8pp_presets_overlay.json";
 
-    public static final int ENGINE_PARAM_COUNT = 74;
+    public static final int ENGINE_PARAM_COUNT = 78;
 
     // Quick Race preference keys (synced with a8pp_racetweaks.cfg)
     public static final String KEY_RACE_RACERS     = "race_racers";
@@ -30,6 +31,7 @@ public final class EngineConfigSchema {
     public static final String KEY_FREECAM_SPEED   = "freecam_speed_mps";
     public static final String KEY_BASELINE_ENGINE = "baseline_engine_v1";
     public static final String KEY_BASELINE_RACE   = "baseline_race_v1";
+    public static final String KEY_PRESETS_TS      = "user_presets_ts";
 
     public static final int CAT_RENDER   = 0;
     public static final int CAT_PHYSICS  = 1;
@@ -166,9 +168,9 @@ public final class EngineConfigSchema {
     public static final ParamDef[] PARAMS = new ParamDef[] {
         // Group 1: Render & Rail Display Range (0..9, 46..48, 51, 56..57)
         new ParamDef(0,  CAT_RENDER, "max_vis_cars",
-            "最大渲染车辆数", "同屏最多渲染的 AI 车辆上限（原默认 720，拉满可达 2048）", "辆",
-            "Max Rendered Cars", "Max AI cars rendered on screen simultaneously (default 720, up to 2048)", "cars",
-            false, 720, 16, 2048, 16),
+            "最大渲染车辆数", "同屏最多渲染的 AI 车辆上限（原默认 720，最高可达 16384）", "辆",
+            "Max Rendered Cars", "Max AI cars rendered on screen simultaneously (default 720, up to 16384)", "cars",
+            false, 720, 16, 16384, 16),
         new ParamDef(1,  CAT_RENDER, "adaptive_vis_enabled",
             "动态帧率自适应降载", "帧率低于 ~33 FPS 时自动温和降低可见车数与物理数，关闭则严格锁定上限", "",
             "Adaptive FPS Load Scaling", "Gently lowers visible & physical cars below ~33 FPS; disable to enforce hard caps", "",
@@ -176,11 +178,11 @@ public final class EngineConfigSchema {
         new ParamDef(2,  CAT_RENDER, "min_vis_cars",
             "自适应保底渲染车数", "开启动态降载时，同屏渲染车辆数不会低于此下限", "辆",
             "Adaptive Min Rendered Cars", "Minimum rendered car floor when Adaptive FPS Load Scaling is enabled", "cars",
-            false, 360, 16, 2048, 16),
+            false, 360, 16, 16384, 16),
         new ParamDef(3,  CAT_RENDER, "far_horizon_m",
-            "最大渲染距离", "AI 车辆最远裁剪视距（远景高架/直道可见范围）", "m",
-            "Max Draw Distance", "Furthest AI car culling horizon (visibility on long straights & overpasses)", "m",
-            false, 1200, 0, 2000, 50),
+            "最大渲染距离", "AI 车辆最远裁剪视距（远景高架/直道可见范围，最高 4000m）", "m",
+            "Max Draw Distance", "Furthest AI car culling horizon (visibility on long straights & overpasses, up to 4000m)", "m",
+            false, 1200, 0, 4000, 50),
         new ParamDef(4,  CAT_RENDER, "rail_min_vis_m",
             "轨道车最近显示距离", "非物理轨道车距离镜头小于此距离时隐藏（0 = 近距离也直接显示；同时作为无碰撞车辆渐隐完全隐形的距离）", "m",
             "Rail Car Min Distance", "Hide non-physical rail cars closer than this distance (0 = always show; also full-fade cutoff for no-collision vehicles)", "m",
@@ -194,24 +196,24 @@ public final class EngineConfigSchema {
             "No-Collision Fade Range", "Distance where no-collision vehicles (rail / invincible physical / ghost traffic) start fading out (always >= Min Distance)", "m",
             false, 100, 0, 400, 5),
         new ParamDef(5,  CAT_RENDER, "rail_max_vis_m",
-            "轨道车最远显示距离", "轨道车最远显示距离（0 = 跟随最大渲染距离）", "m",
-            "Rail Car Max Distance", "Furthest draw distance for rail cars (0 = follow Max Draw Distance)", "m",
-            false, 1200, 0, 2000, 50),
+            "轨道车最远显示距离", "轨道车最远显示距离（0 = 跟随最大渲染距离，最高 4000m）", "m",
+            "Rail Car Max Distance", "Furthest draw distance for rail cars (0 = follow Max Draw Distance, up to 4000m)", "m",
+            false, 1200, 0, 4000, 50),
         new ParamDef(8,  CAT_RENDER, "wave_release_ms",
-            "发车波次释放间隔", "超大规模发车时每波车队进入赛道的错峰释放间隔", "ms",
-            "Launch Wave Release Interval", "Staggered release delay per wave during massive grid starts", "ms",
-            false, 60, 10, 500, 10, false, true),
+            "发车波次释放间隔", "超大规模发车时每波车队进入赛道的错峰释放间隔（>2048人自动加宽单波数量）", "ms",
+            "Launch Wave Release Interval", "Staggered release delay per wave during massive grid starts (auto-scales wave batch past 2048)", "ms",
+            false, 60, 5, 500, 5, false, true),
         new ParamDef(9,  CAT_RENDER, "hidden_rail_div",
-            "隐藏轨道车模拟降频", "屏幕外不可见轨道车的模拟分频倍率（1 = 全帧率模拟，越大越省 CPU）", "x",
-            "Off-Screen Rail Sim Divider", "Simulation divider for off-screen rail cars (1 = full rate; higher saves CPU)", "x",
-            false, 16, 1, 64, 1),
+            "隐藏轨道车模拟降频", "屏幕外不可见轨道车的模拟分频倍率（1 = 全帧率模拟，>2048人自动适度倍增至最高 128x）", "x",
+            "Off-Screen Rail Sim Divider", "Simulation divider for off-screen rail cars (1 = full rate; auto-scales up to 128x past 2048)", "x",
+            false, 16, 1, 128, 1),
         new ParamDef(46, CAT_RENDER, "vis_rail_far_m",
-            "远景可见轨道车降频距离", "屏幕内超过此距离的轨道车启用分帧更新（近于此距离保持 60Hz 全速，3 倍距离外自动再降半）", "m",
-            "Distant Visible Rail Throttle Dist", "On-screen rail cars beyond this distance use staggered updates (full 60Hz closer; 2x divider past 3x dist)", "m",
-            false, 200, 50, 1000, 25),
+            "远景可见轨道车降频距离", "屏幕内超过此距离的非物理轨道车启用分帧更新（0m = 全部非物理轨道车立即分频；>0 时 3 倍距离外自动再降半）", "m",
+            "Distant Visible Rail Throttle Dist", "On-screen non-physics rail cars beyond this distance use staggered updates (0m = throttle all; >0 doubles divider past 3x dist)", "m",
+            false, 200, 0, 1000, 25),
         new ParamDef(47, CAT_RENDER, "vis_rail_div",
-            "远景可见轨道车更新分频", "远景可见轨道车每 N 帧更新一次位置/AI（1 = 关/60Hz，3 = 20Hz，不降 2048 车数且大幅省 CPU）", "x",
-            "Distant Visible Rail Update Divider", "Update distant visible rail cars every N ticks (1 = off/60Hz, 3 = 20Hz; saves CPU while keeping 2048 visible)", "x",
+            "远景可见轨道车更新分频", "远景可见轨道车每 N 帧更新一次位置/AI（1 = 关/60Hz，3 = 20Hz，不降海量车数且大幅省 CPU）", "x",
+            "Distant Visible Rail Update Divider", "Update distant visible rail cars every N ticks (1 = off/60Hz, 3 = 20Hz; saves CPU at massive car counts)", "x",
             false, 3, 1, 16, 1),
         new ParamDef(48, CAT_RENDER, "vis_rail_tween",
             "远景轨道车平滑补间", "为降频更新的可见轨道车自动进行 60Hz 两点位置/朝向插值，中近景开 4x～8x 高分频也能丝滑不顿挫", "",
@@ -336,9 +338,9 @@ public final class EngineConfigSchema {
             "Minimap Opponent Dot Scale", "Scale AI opponent dots on the minimap (default 50% to prevent crowding; auto-scaled further in overview)", "%",
             false, 50, 20, 100, 5),
         new ParamDef(55, CAT_HUD, "minimap_max_dots",
-            "小地图对手点数上限", "大赛事中小地图最多显示的 AI 圆点数量（默认 128 省性能；最高 2048 可全员显示，点数越多渲染开销越大）", "个",
-            "Minimap Opponent Dot Cap", "Max AI opponent dots drawn on the minimap in large races (default 128 for speed; up to 2048 for all racers)", "dots",
-            false, 128, 16, 2048, 16),
+            "小地图对手点数上限", "大赛事中小地图最多显示的 AI 圆点数量（默认 128 省性能；最高 16384 可全员显示，点数越多渲染开销越大）", "个",
+            "Minimap Opponent Dot Cap", "Max AI opponent dots drawn on the minimap in large races (default 128 for speed; up to 16384 for all racers)", "dots",
+            false, 128, 16, 16384, 16),
         new ParamDef(33, CAT_HUD, "max_hud_markers",
             "头顶悬浮名次标上限", "同屏最多显示的对手头顶金字名次与箭头数量（0 = 隐藏所有）", "个",
             "Max Floating Rank Markers", "Max opponent overhead rank numbers & arrows on screen (0 = hide all)", "",
@@ -358,13 +360,13 @@ public final class EngineConfigSchema {
 
         // Group 5: Traffic System (37..40)
         new ParamDef(37, CAT_TRAFFIC, "traffic_max_vis",
-            "大赛事最大可见交通车", "大赛事中同屏可见交通车上限（连接池上限 512）", "辆",
-            "Large-Race Max Visible Traffic", "Max visible traffic vehicles in large races (pool hard limit 512)", "cars",
-            false, 80, 0, 512, 4),
+            "最大可见交通车", "自定义车流的在场车辆上限（对象池最多 4096 辆），实际数量取决于道路和视距", "辆",
+            "Max Visible Traffic", "Live car limit for custom traffic (pool up to 4096), subject to paths and view distance", "cars",
+            false, 80, 0, 4096, 8),
         new ParamDef(38, CAT_TRAFFIC, "traffic_max_phys",
             "交通车物理气泡上限", "玩家周围启用 Bullet 碰撞物理的交通车数量上限", "辆",
             "Traffic Physics Bubble Cap", "Max nearby traffic cars with active Bullet collisions", "cars",
-            false, 16, 0, 64, 2),
+            false, 16, 0, 256, 2),
         new ParamDef(39, CAT_TRAFFIC, "traffic_wake_dist_m",
             "交通车物理唤醒距离", "交通车靠近玩家到此距离内开启碰撞，更远处为轻量幽灵轨道", "m",
             "Traffic Physics Wake Distance", "Traffic enables collision within this range; further away runs as light rails", "m",
@@ -373,6 +375,10 @@ public final class EngineConfigSchema {
             "交通车多车道智能散开", "自动探测路宽并将交通车分散至最多 5 条并行车道", "",
             "Multi-Lane Traffic Spread", "Auto-detects road width and spreads traffic across up to 5 parallel lanes", "",
             true, 1, 0, 1, 1, false, true),
+        new ParamDef(77, CAT_TRAFFIC, "traffic_density_pct",
+            "交通车生成密度倍率", "调整路人车生成紧密程度（默认 100% 保持原观感；拉高配合 5 车道可密排大堵车，开局/重开生效）", "%",
+            "Traffic Spawn Density", "Scales traffic spawn packing density (100% keeps default feel; higher packs 5 lanes bumper-to-bumper on race start/restart)", "%",
+            false, 100, 25, 500, 25, false, true),
 
         // Group 6: Advanced & Diagnostics (41..45, 50)
         new ParamDef(41, CAT_ADVANCED, "large_race_threshold",
@@ -403,6 +409,19 @@ public final class EngineConfigSchema {
             "多核并行加速（实验）", "启用 3 个后台工作线程（共 4 核并行）处理远景车辆插值矩阵、视锥剔除、场景裁剪与渲染队列排序（避开主线程核心，空闲即休眠）", "",
             "Multi-Core Worker Pool (Exp)", "Uses 3 background workers (+main = 4 cores, avoiding main thread's core) for parallel rail tween/node matrices, frustum culling, Scene::RenderPass pre-cull & RenderItem sorting", "",
             true, 1, 0, 1, 1, true, false),
+        new ParamDef(74, CAT_ADVANCED, "gpu_instancing",
+            "3D GPU 实例化总开关（实验）", "批量绘制符合条件的参赛车和路人车。关闭后所有视角恢复原生绘制，局内实时生效。", "",
+            "3D GPU Instancing (Experimental)", "Batch eligible racers and traffic. Turn off to restore native drawing in all views. Applies live.", "",
+            true, 1, 0, 1, 1, true, false),
+
+        new ParamDef(75, CAT_ADVANCED, "gpu_inst_game_cam",
+            "游戏与电影视角 GPU 实例化", "总开关开启时，允许竞速和电影镜头批量绘制参赛车。需要至少 32 辆 AI 且启用大规模比赛优化。局内实时生效，不影响自由视角和路人车。", "",
+            "Race & Cinema Instancing", "With the master switch on, batch racers in race and cinematic views. Requires large-race mode and at least 32 AI. Applies live. Free camera and traffic are unaffected.", "",
+            true, 1, 0, 1, 1, true, false),
+        new ParamDef(76, CAT_ADVANCED, "gpu_inst_min_dist_m",
+            "GPU 实例化最小生效距离", "参赛车距当前镜头达到此距离才可批量绘制。竞速、电影和自由视角均实时生效。设为 0 仍保留物理车、近景高模和渐隐车的原生绘制。", "米",
+            "Minimum Instancing Distance", "Minimum racer distance from the active camera. Applies live in race, cinema and free camera. At 0 m, physics cars, high-detail models and fading cars still use native drawing.", "m",
+            false, 60, 0, 500, 5, true, false),
 
         // Group 7: Cheats, Overlay, Cutscene Skip, Autopilot & Cinema Mode (58..71)
         new ParamDef(68, CAT_UTILITY, "floating_overlay_enabled",
@@ -492,6 +511,14 @@ public final class EngineConfigSchema {
         }
         if (arr[57] < arr[4]) arr[57] = arr[4];
         return arr;
+    }
+
+    // During an upgrade the other process can still return the previous schema.
+    static int[] upgradeBridgeValues(int[] values) {
+        if (values == null || values.length < 75 || values.length >= ENGINE_PARAM_COUNT) return values;
+        int[] upgraded = readEngineArray(null);
+        System.arraycopy(values, 0, upgraded, 0, values.length);
+        return upgraded;
     }
 
     public static String buildEngineCfgText(int[] values) {

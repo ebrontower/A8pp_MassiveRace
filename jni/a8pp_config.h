@@ -2,7 +2,7 @@
 // Persistent race tweak settings + full engine/render/rail/physics/HUD/cheat tuning config
 // + thread-safe mutex mailbox for Java -> game-thread updates.
 // Supports unrestricted Racers/Laps, decimal millisecond Elimination Time (elim_ms),
-// Knockdown target limit, Traffic flow count, and 69 runtime engine & cheat parameters.
+// Knockdown target limit, Traffic flow count, and runtime engine & cheat parameters.
 
 #include <android/log.h>
 #include <limits.h>
@@ -24,22 +24,22 @@ struct RaceTweaksConfig {
     int64_t gui_ts    = 0; // last applied GUI timestamp to avoid clobbering newer in-game edits
 };
 
-static constexpr int ENGINE_CFG_COUNT = 74;
+static constexpr int ENGINE_CFG_COUNT = 78;
 
 struct EngineConfig {
     // Group 1: Rendering & Visibility
-    int32_t max_vis_cars         = 720;   // [0]  16..2048
+    int32_t max_vis_cars         = 720;   // [0]  16..16384
     int32_t adaptive_vis_enabled = 1;     // [1]  0..1
-    int32_t min_vis_cars         = 360;   // [2]  16..2048
-    int32_t far_horizon_m        = 1200;  // [3]  0..2000
+    int32_t min_vis_cars         = 360;   // [2]  16..16384
+    int32_t far_horizon_m        = 1200;  // [3]  0..4000
 
     // Group 2: Rail Mode Cars
     int32_t rail_min_vis_m       = 60;    // [4]  0..300
-    int32_t rail_max_vis_m       = 1200;  // [5]  0..2000 (0 = follow far_horizon_m)
+    int32_t rail_max_vis_m       = 1200;  // [5]  0..4000 (0 = follow far_horizon_m)
     int32_t rail_ground_snap     = 1;     // [6]  0..1
     int32_t detach_rail_bullet   = 1;     // [7]  0..1
-    int32_t wave_release_ms      = 60;    // [8]  10..500
-    int32_t hidden_rail_div      = 16;    // [9]  1..64
+    int32_t wave_release_ms      = 60;    // [8]  5..500
+    int32_t hidden_rail_div      = 16;    // [9]  1..128
 
     // Group 3: Active Physics Bubble
     int32_t max_phys_cars        = 112;   // [10] 8..256
@@ -75,8 +75,8 @@ struct EngineConfig {
     int32_t hud_next_delay_ms    = 3100;  // [36] 0..15000
 
     // Group 6: Traffic System
-    int32_t traffic_max_vis      = 80;    // [37] 0..512
-    int32_t traffic_max_phys     = 16;    // [38] 0..64
+    int32_t traffic_max_vis      = 80;    // [37] 0..4096
+    int32_t traffic_max_phys     = 16;    // [38] 0..256
     int32_t traffic_wake_dist_m  = 95;    // [39] 20..250
     int32_t traffic_multilane    = 1;     // [40] 0..1
 
@@ -88,7 +88,7 @@ struct EngineConfig {
     int32_t diag_log_enabled     = 1;     // [45] 0..1
 
     // Group 8: Distant Visible-Rail Staggered Update & Interpolation
-    int32_t vis_rail_far_m       = 200;   // [46] 50..1000
+    int32_t vis_rail_far_m       = 200;   // [46] 0..1000
     int32_t vis_rail_div         = 3;     // [47] 1..16 (1 = off / full 60Hz)
     int32_t vis_rail_tween       = 1;     // [48] 0..1 (60Hz two-point lerp/nlerp)
 
@@ -103,7 +103,7 @@ struct EngineConfig {
     int32_t minimap_overview     = 0;     // [52] 0..1 (fixed non-rotating full-track overview minimap, no edge fade)
     int32_t minimap_dot_scale    = 50;    // [53] 20..100 (% scale for AI opponent dots on minimap)
     int32_t minimap_size_pct     = 100;   // [54] 50..250 (% on-screen minimap display size, both modes)
-    int32_t minimap_max_dots     = 128;   // [55] 16..2048 (max AI opponent dots rendered on minimap)
+    int32_t minimap_max_dots     = 128;   // [55] 16..16384 (max AI opponent dots rendered on minimap)
 
     // Group 12: No-Collision Vehicle Smooth Proximity Fade (Rail AI, Invincible Physical AI, Ghost Traffic)
     int32_t rail_fade_enabled    = 1;     // [56] 0..1 (fade no-collision vehicles smoothly between rail_fade_dist_m and rail_min_vis_m)
@@ -130,6 +130,10 @@ struct EngineConfig {
     int32_t cinema_mode              = 0;  // [71] 0..1 (vanilla post-finish EndRace camera + auto hide HUD + autopilot)
     int32_t freecam_clean_filters    = 1;  // [72] 0..1 (Free Cam blocks transient lens filters while keeping track zone LUTs)
     int32_t mt_worker_enabled        = 1;  // [73] 0..1 (4-thread worker pool for parallel cull/tween/renderpass/sort)
+    int32_t gpu_instancing           = 1;  // [74] master, including traffic
+    int32_t gpu_inst_game_cam        = 1;  // [75] 0..1 (race and cinematic cameras)
+    int32_t gpu_inst_min_dist_m      = 60; // [76] 0..500 (racers, all cameras)
+    int32_t traffic_density_pct      = 100; // [77] 25..500 (% traffic spawn packing density; 100=default)
 };
 
 static pthread_mutex_t g_cfg_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -151,17 +155,17 @@ static inline int32_t clamp_range_i32(int32_t v, int32_t lo, int32_t hi) {
 }
 
 static void ecfg_sanitize(EngineConfig& e) {
-    e.max_vis_cars         = clamp_range_i32(e.max_vis_cars, 16, 2048);
+    e.max_vis_cars         = clamp_range_i32(e.max_vis_cars, 16, 16384);
     e.adaptive_vis_enabled = clamp_range_i32(e.adaptive_vis_enabled, 0, 1);
     e.min_vis_cars         = clamp_range_i32(e.min_vis_cars, 16, e.max_vis_cars);
-    e.far_horizon_m        = clamp_range_i32(e.far_horizon_m, 0, 2000);
+    e.far_horizon_m        = clamp_range_i32(e.far_horizon_m, 0, 4000);
 
     e.rail_min_vis_m       = clamp_range_i32(e.rail_min_vis_m, 0, 300);
-    e.rail_max_vis_m       = clamp_range_i32(e.rail_max_vis_m, 0, 2000);
+    e.rail_max_vis_m       = clamp_range_i32(e.rail_max_vis_m, 0, 4000);
     e.rail_ground_snap     = 1;
     e.detach_rail_bullet   = 1;
-    e.wave_release_ms      = clamp_range_i32(e.wave_release_ms, 10, 500);
-    e.hidden_rail_div      = clamp_range_i32(e.hidden_rail_div, 1, 64);
+    e.wave_release_ms      = clamp_range_i32(e.wave_release_ms, 5, 500);
+    e.hidden_rail_div      = clamp_range_i32(e.hidden_rail_div, 1, 128);
 
     e.max_phys_cars        = clamp_range_i32(e.max_phys_cars, 8, 256);
     e.launch_phys_cars     = clamp_range_i32(e.launch_phys_cars, 8, 256);
@@ -193,8 +197,8 @@ static void ecfg_sanitize(EngineConfig& e) {
     e.leaderboard_limit    = clamp_range_i32(e.leaderboard_limit, 8, 128);
     e.hud_next_delay_ms    = clamp_range_i32(e.hud_next_delay_ms, 0, 15000);
 
-    e.traffic_max_vis      = clamp_range_i32(e.traffic_max_vis, 0, 512);
-    e.traffic_max_phys     = clamp_range_i32(e.traffic_max_phys, 0, 64);
+    e.traffic_max_vis      = clamp_range_i32(e.traffic_max_vis, 0, 4096);
+    e.traffic_max_phys     = clamp_range_i32(e.traffic_max_phys, 0, 256);
     e.traffic_wake_dist_m  = clamp_range_i32(e.traffic_wake_dist_m, 20, 250);
     e.traffic_multilane    = clamp_range_i32(e.traffic_multilane, 0, 1);
 
@@ -204,7 +208,7 @@ static void ecfg_sanitize(EngineConfig& e) {
     e.decal_max_inflight   = clamp_range_i32(e.decal_max_inflight, 1, 12);
     e.diag_log_enabled     = clamp_range_i32(e.diag_log_enabled, 0, 1);
 
-    e.vis_rail_far_m       = clamp_range_i32(e.vis_rail_far_m, 50, 1000);
+    e.vis_rail_far_m       = clamp_range_i32(e.vis_rail_far_m, 0, 1000);
     e.vis_rail_div         = clamp_range_i32(e.vis_rail_div, 1, 16);
     e.vis_rail_tween       = clamp_range_i32(e.vis_rail_tween, 0, 1);
     e.exp_phys_hz          = clamp_range_i32(e.exp_phys_hz, 15, 60);
@@ -213,7 +217,7 @@ static void ecfg_sanitize(EngineConfig& e) {
     e.minimap_overview     = clamp_range_i32(e.minimap_overview, 0, 1);
     e.minimap_dot_scale    = clamp_range_i32(e.minimap_dot_scale, 20, 100);
     e.minimap_size_pct     = clamp_range_i32(e.minimap_size_pct, 50, 250);
-    e.minimap_max_dots     = clamp_range_i32(e.minimap_max_dots, 16, 2048);
+    e.minimap_max_dots     = clamp_range_i32(e.minimap_max_dots, 16, 16384);
     e.rail_fade_enabled    = clamp_range_i32(e.rail_fade_enabled, 0, 1);
     e.rail_fade_dist_m     = clamp_range_i32(e.rail_fade_dist_m, e.rail_min_vis_m, 400);
 
@@ -233,6 +237,10 @@ static void ecfg_sanitize(EngineConfig& e) {
     e.cinema_mode              = clamp_range_i32(e.cinema_mode, 0, 1);
     e.freecam_clean_filters    = clamp_range_i32(e.freecam_clean_filters, 0, 1);
     e.mt_worker_enabled        = clamp_range_i32(e.mt_worker_enabled, 0, 1);
+    e.gpu_instancing           = clamp_range_i32(e.gpu_instancing, 0, 1);
+    e.gpu_inst_game_cam        = clamp_range_i32(e.gpu_inst_game_cam, 0, 1);
+    e.gpu_inst_min_dist_m      = clamp_range_i32(e.gpu_inst_min_dist_m, 0, 500);
+    e.traffic_density_pct      = clamp_range_i32(e.traffic_density_pct, 25, 500);
 }
 
 static void cfg_set_dir(const char* dir) {
@@ -334,6 +342,10 @@ static void ecfg_apply_array(const int32_t* v, int count) {
     if (count > 71) g_ecfg.cinema_mode              = v[71];
     if (count > 72) g_ecfg.freecam_clean_filters    = v[72];
     if (count > 73) g_ecfg.mt_worker_enabled        = v[73];
+    if (count > 74) g_ecfg.gpu_instancing           = v[74];
+    if (count > 75) g_ecfg.gpu_inst_game_cam        = v[75];
+    if (count > 76) g_ecfg.gpu_inst_min_dist_m      = v[76];
+    if (count > 77) g_ecfg.traffic_density_pct      = v[77];
     ecfg_sanitize(g_ecfg);
     EngineConfig s = g_ecfg;
     pthread_mutex_unlock(&g_cfg_mu);
@@ -433,6 +445,10 @@ static void ecfg_load() {
         else if (!strcmp(key, "cinema_mode"))              g_ecfg.cinema_mode = val;
         else if (!strcmp(key, "freecam_clean_filters"))    g_ecfg.freecam_clean_filters = val;
         else if (!strcmp(key, "mt_worker_enabled"))        g_ecfg.mt_worker_enabled = val;
+        else if (!strcmp(key, "gpu_instancing"))           g_ecfg.gpu_instancing = val;
+        else if (!strcmp(key, "gpu_inst_game_cam"))        g_ecfg.gpu_inst_game_cam = val;
+        else if (!strcmp(key, "gpu_inst_min_dist_m"))      g_ecfg.gpu_inst_min_dist_m = val;
+        else if (!strcmp(key, "traffic_density_pct"))      g_ecfg.traffic_density_pct = val;
     }
     fclose(f);
     ecfg_sanitize(g_ecfg);
@@ -522,6 +538,10 @@ static void ecfg_save() {
     fprintf(f, "cinema_mode=%d\n", e.cinema_mode);
     fprintf(f, "freecam_clean_filters=%d\n", e.freecam_clean_filters);
     fprintf(f, "mt_worker_enabled=%d\n", e.mt_worker_enabled);
+    fprintf(f, "gpu_instancing=%d\n", e.gpu_instancing);
+    fprintf(f, "gpu_inst_game_cam=%d\n", e.gpu_inst_game_cam);
+    fprintf(f, "gpu_inst_min_dist_m=%d\n", e.gpu_inst_min_dist_m);
+    fprintf(f, "traffic_density_pct=%d\n", e.traffic_density_pct);
     fclose(f);
     pthread_mutex_unlock(&g_cfg_mu);
 }
@@ -617,12 +637,12 @@ static inline int32_t step_preset(int32_t cur, const int32_t* table, int count, 
     }
 }
 
-static const int32_t PRESET_RACERS[]    = { 0, 1, 2, 4, 8, 12, 16, 24, 32, 64, 128, 256, 512, 1024, 2048 };
+static const int32_t PRESET_RACERS[]    = { 0, 1, 2, 4, 8, 12, 16, 24, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 10000, 16384 };
 static const int32_t PRESET_LAPS[]      = { 0, 1, 2, 3, 5, 10, 20, 50, 99 };
 // Elimination interval presets in milliseconds (0=Default, 0.1s, 0.333s, 0.5s, 1s, 5s, 10s, 15s, 20s, 30s, 45s, 60s, 120s)
 static const int32_t PRESET_ELIM_MS[]   = { 0, 100, 333, 500, 1000, 5000, 10000, 15000, 20000, 30000, 45000, 60000, 120000 };
 static const int32_t PRESET_KNOCKDOWN[] = { 0, 5, 10, 15, 30, 50, 100, 500, 1000 };
-static const int32_t PRESET_TRAFFIC[]   = { 0, 2, 4, 8, 12, 16, 24, 32, 64, 128, 256, 512, 1024, 2048 };
+static const int32_t PRESET_TRAFFIC[]   = { 0, 2, 4, 8, 12, 16, 24, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192 };
 
 // Low-frequency game diagnostics. Close each batch so a process kill cannot
 // strand the last load report in a libc buffer. No open handles across races.

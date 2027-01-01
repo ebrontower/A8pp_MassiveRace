@@ -51,6 +51,7 @@ static constexpr uint64_t OFF_INGAME_HUD_RENDER        = 0x00a2dfe0; // InGameHU
 static constexpr uint64_t OFF_GMR_DRAW_TOP_HUD         = 0x00a63478; // GameModeRendererBase::DrawTopHUD
 static constexpr uint64_t OFF_HUD_GUI_REND_CALL        = 0x00a2e058; // bl 0x4bd0ac inside InGameHUD::Render
 static constexpr uint64_t OFF_MINIMAP_RENDER           = 0x00a3d778; // Minimap::Render(gmr + 0xaba8)
+static constexpr uint64_t OFF_STUNT_HUD_RENDER         = 0x009f9788; // Right-side stunt/achievement counter HUD Render(gmr+0x78)
 static constexpr uint64_t OFF_MODEL_UPDATE_LOD         = 0x01bbd0d4; // jet::Model::UpdateLOD(model)
 static constexpr uint64_t OFF_BUILD_POSTFX_CHAIN       = 0x009f1e50; // GameLevel::BuildPostFXChain(level, outVec, flags)
 static constexpr uint64_t OFF_RENDER_SCREEN_OIL        = 0x009f2dc0; // GameLevel::RenderScreenOil(level)
@@ -97,12 +98,16 @@ static float g_in_look_dpitch = 0.0f;
 static bool     g_fc_inited              = false;
 static bool     g_fc_in_render           = false;
 static bool     g_fc_map_override_active = false;
+static void*    g_fc_override_level = nullptr;
+static void*    g_fc_override_pvs = nullptr;
+static bool     g_fc_recover_main = false;
+static inline void restore_map(void* level);
 static int32_t  g_fc_render_pass         = 0;
 static uint32_t g_fc_frame_seq           = 1;
 static void*    g_fc_main_cam            = nullptr;
 
 // Per-frame O(1) vehicle model tag set so Free Cam never screen-size-culls vehicles from high altitude!
-static constexpr uint32_t VEH_MDL_CAP = 4096u;
+static constexpr uint32_t VEH_MDL_CAP = 32768u;
 struct VehMdlSlot { void* ptr; uint32_t seq; };
 static VehMdlSlot g_veh_mdl_tab[VEH_MDL_CAP];
 
@@ -217,7 +222,7 @@ static inline bool should_clean_filters() {
 }
 
 static inline bool get_freecam_pos(Vec3* out) {
-    if (!out || !is_freecam_enabled() || !g_fc_inited || !valid_vec3(g_fc_pos)) return false;
+    if (!out || (!g_fc_in_render && !is_freecam_enabled()) || !g_fc_inited || !valid_vec3(g_fc_pos)) return false;
     *out = g_fc_pos;
     return true;
 }
@@ -282,6 +287,9 @@ static inline void on_race_exit_or_restart(bool clear_time_freeze = true) {
     g_fc_inited              = false;
     g_fc_in_render           = false;
     g_fc_map_override_active = false;
+    g_fc_override_level       = nullptr;
+    g_fc_override_pvs         = nullptr;
+    g_fc_recover_main         = false;
     g_fc_render_pass         = 0;
     g_fc_main_cam            = nullptr;
     g_fc_last_ns             = 0;
@@ -425,6 +433,7 @@ static inline void apply_live_race_modes(void* level, void* target_racer) {
     const bool sp_ok = a8cheat::refresh_singleplayer_gate(level);
     if (!sp_ok && (is_freecam_enabled() || is_time_frozen())) {
         FC_LOGW("Force-clearing TimeFreeze/FreeCam in Multiplayer/Online race");
+        restore_map(level);
         on_race_exit_or_restart(true);
     }
     const EngineConfig ec = ecfg_snapshot();
@@ -619,7 +628,9 @@ static inline void clear_frustum_vis_cooldowns(void* level, bool reset_buckets =
     if ((bytes % 0x18u) != 0 || bytes > 200000u * 0x18u) return;
     for (char* it = beg; it < end; it += 0x18) {
         *(int32_t*)(it + 0x10) = 0;
-        if (reset_buckets) *(uint32_t*)(it + 0x00) = 3u;
+        // 9ecc84 returns 3 for distant objects. 9eb448 won't apply
+        // the visibility transition when the old bucket is also 3.
+        if (reset_buckets) *(uint32_t*)(it + 0x00) = UINT32_MAX;
     }
 }
 
@@ -742,6 +753,7 @@ static inline void force_all_level_entities_visible(void* level) {
         if (!ent || !*(void***)ent) continue;
         if (is_hud_map_deco_ent(ent)) continue;
         void* vis_ctrl = *(void**)((char*)ent + 0x80);
+        if (vis_ctrl && *((uint8_t*)vis_ctrl + 4)) continue;
         bool hide_proxy = vis_ctrl && (*((uint8_t*)vis_ctrl + 0x05) != 0) &&
                           (*((uint8_t*)vis_ctrl + 0x04) == 0) && is_low_lod_proxy_entity(ent);
         uint8_t want = hide_proxy ? 0u : 1u;
@@ -766,7 +778,7 @@ static inline void set_all_visibility_zones_override(bool force_all_visible) {
     auto fn_get_ent = (void*(*)(void*, uint32_t))(g_base + OFF_GROUP_GET_ENT);
 
     uint32_t gcnt = fn_grp_cnt(world);
-    if (gcnt > 4096u) gcnt = 4096u;
+    if (gcnt > 16384u) gcnt = 16384u;
     uint32_t shown = 0;
     uint32_t proxies_hidden = 0;
     for (uint32_t g = 0; g < gcnt; ++g) {
@@ -808,7 +820,7 @@ static FnVisCtrlUpdateZone orig_VisCtrlUpdateZone = nullptr;
 // keeping high-detail track chunks visible and low-poly proxies hidden! On Free Cam exit,
 // set_all_visibility_zones_override(false) restores every chunk to its true ref_count state.
 static void hook_VisCtrlUpdateZone(void* vis_ctrl, void* ent, uint8_t enter) {
-    if (is_freecam_enabled() && vis_ctrl) {
+    if (g_fc_map_override_active && vis_ctrl && *((uint8_t*)vis_ctrl+5)) {
         int32_t ref = *(int32_t*)vis_ctrl;
         if (enter & 1u) {
             *(int32_t*)vis_ctrl = ref + 1;
@@ -828,21 +840,44 @@ static void hook_VisCtrlUpdateZone(void* vis_ctrl, void* ent, uint8_t enter) {
     orig_VisCtrlUpdateZone(vis_ctrl, ent, enter);
 }
 
-static inline void set_level_pvs_enabled(void* level, bool enabled) {
-    if (!level || !g_base) return;
-    void* pvs_obj = *(void**)((char*)level + 0x960);
-    if (!pvs_obj) return;
-    void* pvs_scene = *(void**)((char*)pvs_obj + 0x10);
-    if (pvs_scene) {
-        uint8_t cur = *((uint8_t*)pvs_scene + 0x410);
-        uint8_t want = enabled ? 1u : 0u;
-        if (cur != want) {
-            ((void(*)(void*, uint8_t))(g_base + OFF_PVS_SET_ENABLED))(pvs_scene, want);
-        }
+using FnPvsUpdate = void(*)(void*);
+static FnPvsUpdate orig_PvsUpdate = nullptr;
+static inline void suspend_pvs(void* pvs) {
+    void* scene = pvs ? *(void**)((char*)pvs + 0x10) : nullptr;
+    if (scene && *((uint8_t*)scene + 0x410))
+        ((void(*)(void*, uint8_t))(g_base + OFF_PVS_SET_ENABLED))(scene, 0);
+}
+
+// Game thread only. UI requests never change the active pass underneath
+// a cull worker. Run before the first normal Update OR Render (freeze).
+static inline void restore_map(void* level) {
+    if (!g_fc_map_override_active || g_fc_in_render || !level || !g_base) return;
+    g_fc_map_override_active = false;
+    void* owner = g_fc_override_level;
+    g_fc_override_level = nullptr;
+    g_fc_override_pvs = nullptr;
+    g_fc_inited = false;
+    g_fc_last_ns = 0;
+    g_fc_main_cam = nullptr;
+    g_fc_render_pass = 0;
+    memset(g_veh_mdl_tab,0,sizeof(g_veh_mdl_tab));
+    if (level != owner) return;
+    set_all_visibility_zones_override(false);
+    // 131b238..36c needs the OLD cell to release its hidden groups.
+    // 131b474 chooses enabled/disabled from the native camera policy.
+    void* pvs = *(void**)((char*)level + 0x960);
+    if (pvs && orig_PvsUpdate && *(void**)pvs && *(void**)((char*)pvs+8) &&
+        *(void**)((char*)pvs+0x10)) orig_PvsUpdate(pvs);
+    clear_frustum_vis_cooldowns(level,true);
+    if (get_renderer_camera()) {
+        if (orig_UpdateFrustumVis) orig_UpdateFrustumVis(level);
+        else ((void(*)(void*))(g_base + OFF_GAMELEVEL_FRUSTUM))(level);
     }
-    if (enabled) {
-        *(int32_t*)((char*)pvs_obj + 0x18) = -1; // force PVS cell recompute on next Update
-    }
+    g_fc_recover_main = true;
+    FC_LOGI("FreeCam exited -> restored zones, native PVS and frustum buckets");
+}
+static inline void restore_if_requested(void* level) {
+    if (g_fc_map_override_active && !is_freecam_enabled()) restore_map(level);
 }
 
 // RAII guard around GameLevel::Render(level):
@@ -852,7 +887,9 @@ static inline void set_level_pvs_enabled(void* level, bool enabled) {
 //   and restores them cleanly on Free Cam exit.
 struct ScopedFreeCam {
     static constexpr size_t CAM_SAVE_OFF  = 0x20;
-    static constexpr size_t CAM_SAVE_SIZE = 0x1f0; // 0x20..0x210
+    // 1bafe58 passes cam+19c to 1bb6ea4. The sphere test reads
+    // planes through +ac and 1bb73a4 stores the final corner at +110.
+    static constexpr size_t CAM_SAVE_SIZE = 0x19c + 0x114 - CAM_SAVE_OFF;
 
     void*   level       = nullptr;
     void*   cams[4]     = {nullptr, nullptr, nullptr, nullptr};
@@ -874,15 +911,7 @@ struct ScopedFreeCam {
     ScopedFreeCam(void* lvl, const Vec3* fallback_pos, bool has_fallback_pos) {
         if (lvl) sync_clean_lut_layers(lvl);
         if (!is_freecam_enabled()) {
-            if (g_fc_map_override_active && lvl && g_base) {
-                g_fc_map_override_active = false;
-                set_all_visibility_zones_override(false);
-                set_level_pvs_enabled(lvl, true);
-                clear_frustum_vis_cooldowns(lvl, true);
-                if (orig_UpdateFrustumVis) orig_UpdateFrustumVis(lvl);
-                else ((void(*)(void*))(g_base + OFF_GAMELEVEL_FRUSTUM))(lvl);
-                FC_LOGI("FreeCam exited -> restored VisibilityZones, PVS, map culling & LOD");
-            }
+            restore_map(lvl);
             g_fc_inited    = false;
             g_fc_in_render = false;
             g_fc_main_cam  = nullptr;
@@ -909,7 +938,11 @@ struct ScopedFreeCam {
 
         // Unlock ALL high-detail VisibilityZone big-chunk EntityGroups (hiding duplicate
         // low-poly proxies) + disable PVS + activate all non-proxy frustum-table entities!
-        set_level_pvs_enabled(level, false);
+        if (g_fc_override_level != level) g_fc_map_override_active = false;
+        g_fc_override_level = level;
+        g_fc_recover_main = false;
+        g_fc_override_pvs = *(void**)((char*)level+0x960);
+        if (orig_PvsUpdate) suspend_pvs(g_fc_override_pvs);
         if (!g_fc_map_override_active) {
             set_all_visibility_zones_override(true);
             force_all_level_entities_visible(level);
@@ -1016,25 +1049,15 @@ struct ScopedFreeCam {
 // Completely disable GameLevel::UpdateFrustumVisibility culling during Free Cam;
 // restored cleanly on Free Cam exit by ScopedFreeCam.
 static void hook_UpdateFrustumVis(void* level) {
-    if (is_freecam_enabled()) {
-        return;
-    }
+    if (g_fc_map_override_active && level==g_fc_override_level) return;
     orig_UpdateFrustumVis(level);
 }
 
 // Block PVS::Update (0x0131b200) during Free Cam so GameLevel::Update never re-enables PVS
 // or hides map submeshes based on the player car's cell!
-using FnPvsUpdate = void(*)(void* pvs_obj);
-static FnPvsUpdate orig_PvsUpdate = nullptr;
-
 static void hook_PvsUpdate(void* pvs_obj) {
-    if (is_freecam_enabled()) {
-        if (pvs_obj && g_base) {
-            void* pvs_scene = *(void**)((char*)pvs_obj + 0x10);
-            if (pvs_scene && *((uint8_t*)pvs_scene + 0x410) != 0) {
-                ((void(*)(void*, uint8_t))(g_base + OFF_PVS_SET_ENABLED))(pvs_scene, 0);
-            }
-        }
+    if (g_fc_map_override_active && pvs_obj && pvs_obj==g_fc_override_pvs) {
+        suspend_pvs(pvs_obj);
         return;
     }
     orig_PvsUpdate(pvs_obj);
@@ -1051,7 +1074,7 @@ using FnSceneCullModel = uint32_t(*)(void* scene, void* model);
 static FnSceneCullModel orig_SceneCullModel = nullptr;
 
 static uint32_t hook_SceneCullModel(void* scene, void* model) {
-    if (is_freecam_enabled() && g_fc_in_render && scene && model) {
+    if (g_fc_in_render && scene && model) {
         if (g_fc_render_pass == 0) {
             uint8_t sv_flags = *((uint8_t*)scene + 0x340);
             float rad = *(float*)((char*)model + 0x14);
@@ -1087,7 +1110,7 @@ using FnModelUpdateLod = void(*)(void* model);
 static FnModelUpdateLod orig_ModelUpdateLod = nullptr;
 
 static void hook_ModelUpdateLod(void* model) {
-    if (is_freecam_enabled() && model && g_fc_render_pass != 0) {
+    if (g_fc_in_render && model && g_fc_render_pass != 0) {
         uint32_t sv_lod  = *(uint32_t*)((char*)model + 0x88);
         int32_t  sv_bias = *(int32_t*)((char*)model + 0x8c);
         orig_ModelUpdateLod(model);
@@ -1162,10 +1185,20 @@ static void hook_HudGuiRender(void* layer, uint32_t dt) {
     orig_HudGuiRender(layer, dt);
 }
 
+// Hide right-side stunt/achievement counter HUD during Free Cam.
+using FnStuntHudRender = void(*)(void* stunt_hud);
+static FnStuntHudRender orig_StuntHudRender = nullptr;
+
+static void hook_StuntHudRender(void* stunt_hud) {
+    if (is_freecam_enabled()) return;
+    orig_StuntHudRender(stunt_hud);
+}
+
 struct FreeCamHookStatus {
     bool allHud;
     bool topHud;
     bool guiHud;
+    bool stuntHud;
     bool frustum;
     bool pvsUpd;
     bool visZone;
@@ -1186,6 +1219,8 @@ static FreeCamHookStatus install_hooks(uintptr_t base) {
                                         (void*)hook_DrawTopHud, (void**)&orig_DrawTopHud);
     st.guiHud    = a8hook::install_short_call((void*)(base + OFF_HUD_GUI_REND_CALL),
                                               (void*)hook_HudGuiRender, (void**)&orig_HudGuiRender);
+    st.stuntHud  = a8hook::install_hook((void*)(base + OFF_STUNT_HUD_RENDER),
+                                        (void*)hook_StuntHudRender, (void**)&orig_StuntHudRender);
     st.frustum   = a8hook::install_hook((void*)(base + OFF_GAMELEVEL_FRUSTUM),
                                         (void*)hook_UpdateFrustumVis, (void**)&orig_UpdateFrustumVis);
     st.pvsUpd    = a8hook::install_hook((void*)(base + OFF_PVS_UPDATE),
@@ -1207,8 +1242,8 @@ static FreeCamHookStatus install_hooks(uintptr_t base) {
     bool wrkUpd   = a8hook::install_hook((void*)(base + OFF_WRECK_FX_UPDATE),
                                          (void*)hook_WreckFxUpdate, (void**)&orig_WreckFxUpdate);
     st.wreckFx = wrkStart && wrkUpd;
-    FC_LOGI("FreeCam/HUD/LOD/Filter hooks: allHud=%d top=%d gui=%d frust=%d pvs=%d visZ=%d cull=%d lod=%d pfx=%d oil=%d lut=%d wrkFx=%d",
-            (int)st.allHud, (int)st.topHud, (int)st.guiHud, (int)st.frustum, (int)st.pvsUpd,
+    FC_LOGI("FreeCam/HUD/LOD/Filter hooks: allHud=%d top=%d gui=%d stunt=%d frust=%d pvs=%d visZ=%d cull=%d lod=%d pfx=%d oil=%d lut=%d wrkFx=%d",
+            (int)st.allHud, (int)st.topHud, (int)st.guiHud, (int)st.stuntHud, (int)st.frustum, (int)st.pvsUpd,
             (int)st.visZone, (int)st.sceneCull, (int)st.modelLod, (int)st.postFx, (int)st.screenOil,
             (int)st.lutLayer, (int)st.wreckFx);
     return st;

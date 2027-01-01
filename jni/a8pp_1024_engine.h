@@ -17,6 +17,7 @@
 #include "arm64_hook.h"
 #include "a8pp_config.h"
 #include "a8pp_mt.h"
+#include "a8pp_instancing.h"
 
 #define ENG_DIAG(...) a8diag::log("A8PP_1024", __VA_ARGS__)
 #define ENG_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "A8PP_1024", __VA_ARGS__)
@@ -74,8 +75,9 @@ static constexpr uint64_t  OFF_MINIMAP_UPDATE_CAM_CALL = 0x00a68028; // bl 0x00a
 static constexpr uint64_t  OFF_MINIMAP_COLLECT_DOTS    = 0x00a6b490; // Minimap::CollectRacerDots(gmr, outVec)
 static constexpr uint64_t  OFF_MINIMAP_VEC_INSERT      = 0x00a6b8f0; // vector<MinimapDot>::insert(vec, pos, first, last)
 static constexpr uint64_t  OFF_CAM_SET_VIEWPORT        = 0x01baf838; // Camera::SetViewport(cam, const int32_t rect[4])
+static constexpr uint64_t  OFF_GOT_GL_SHADER_SOURCE    = 0x028c1438;
 static constexpr uint64_t  OFF_CAM_GET_ASPECT          = 0x01baf8d8; // Camera::GetAspectRatio(cam)
-static constexpr uint64_t  OFF_GOT_GL_SHADER_SOURCE    = 0x028c1438; // GOT JUMP_SLOT for glShaderSource
+
 static constexpr uint64_t  OFF_LOOK_DIR_QUAT           = 0x00438044; // LookDirQuat(lookDir*, upDir*) [sret x8]
 static constexpr uint64_t  OFF_GLOBAL_TRACKPOS_MGR     = 0x028e36c8; // TrackPosMgr* (+0x08 = Track*)
 static constexpr uint64_t  OFF_GLOBAL_WORLD_MGR        = 0x028e3250; // World* (EntityManager)
@@ -143,17 +145,25 @@ static constexpr uint64_t OFF_NODE_SET_TRS_LOCAL       = 0x01bc433c; // Node::Se
 static constexpr uint64_t OFF_NODE_UPDATE_WORLD_MAT    = 0x01bbc5fc; // Node::UpdateWorldMatrix(node)
 static constexpr uint64_t OFF_MODEL_UPDATE_NODE_HIER   = 0x01bbc8b4; // Model::UpdateNodeHierarchy(model, rootNode)
 static constexpr uint64_t OFF_CAR_ENTITY_POST_UPDATE   = 0x00b2e670; // CarEntity::PostUpdate(racer) (visual+audio only)
+static constexpr uint64_t OFF_BIKE_ENTITY_POST_UPDATE  = 0x00b2d00c; // BikeEntity::PostUpdate(racer)
+static constexpr uint64_t OFF_CAR_ENTITY_RENDER        = 0x00b2e73c; // CarEntity::Render(racer) (vt+0x100)
+static constexpr uint64_t OFF_BIKE_ENTITY_RENDER       = 0x00b2d0d8; // BikeEntity::Render(racer) (vt+0x100)
+static constexpr uint64_t OFF_CAR_E0_THUNK             = 0x00b2f5f0; // CarEntity UpdE0 thunk (sub x0,#0x188; b 0xb2ec10)
+static constexpr uint64_t OFF_BIKE_E0_THUNK            = 0x00b2df8c; // BikeEntity UpdE0 thunk (sub x0,#0x188; b 0xb2d5ac)
+static constexpr uint64_t OFF_GM_LOOP_AI_HEAD          = 0x00a42ed4; // ldr x23, [x25] (per-RacerInfo loop head)
 static constexpr uint64_t OFF_GM_LOOP_AI_TAIL          = 0x00a4307c; // ldr x8, [x19] (7-vcall tail inside GameModeBase::Update)
 static constexpr uint64_t OFF_GM_LOOP_AI_NEXT          = 0x00a43118; // add x25, x25, #8 (next RacerInfo*)
+static constexpr uint64_t OFF_TRACKPOS_WW_CALL         = 0x014a4254; // bl 0x14a4308 (UpdateWrongWayTimer in TrackPosMgr::Update)
+static constexpr uint64_t OFF_TRACKPOS_SORT_CALL       = 0x014a4288; // bl 0x14b9bdc (std::sort 10k entries in TrackPosMgr::Update)
 static constexpr uint64_t OFF_INGAME_HUD_UPDATE        = 0x00a2e8a0; // InGameHUD::Update(self, dt)
 static constexpr uint64_t OFF_GSLOADING_UPDATE         = 0x00d167c0; // GS_Loading::Update(self) (18-state machine profiler)
 static constexpr uint64_t OFF_GSLOADING_DECAL_CALL     = 0x00d18ec8; // bl 0x5944d0 inside GS_Loading::Render
 static constexpr uint64_t OFF_A8PP_TAP_STATE           = 0x04160088; // A8++ post-finish tap-to-skip state (.bss)
-static constexpr uint64_t OFF_TRAFFIC_POOL_INIT_IMM    = 0x014a4d7c; // orr w1, wzr, #0x10 -> mov w1, #128 (TrafficManager pool)
+static constexpr uint64_t OFF_TRAFFIC_POOL_INIT_IMM    = 0x014a4d7c; // orr w1, wzr, #16 (capacity)
 static constexpr uint64_t OFF_TRAFFIC_GEN_CALL         = 0x00afd290; // bl 0x14a52b4 (TrafficManager::GenerateAllNodes)
 static constexpr uint64_t OFF_TRAFFIC_UPDATE           = 0x014a5798; // TrafficManager::Update(self)
 static constexpr uint64_t OFF_TRAFFIC_CAR_SET_PHYS     = 0x0061c56c; // TrafficCar::SetPhysicsEnabled(car, bool enable)
-static constexpr uintptr_t OFF_TRAFFIC_CAR_VT          = 0x02794058; // TrafficCar primary vtable (+0xF0 Render = 0x0061b478)
+static constexpr uintptr_t OFF_TRAFFIC_CAR_VT          = a8car::TrafficCarVT; // 0x02794048, Render +0x100
 static constexpr uint64_t OFF_TRAFFIC_CAR_RENDER       = 0x0061b478; // TrafficCar::Render(car)
 static constexpr uint64_t OFF_TRAFFIC_TOO_CLOSE_CALL   = 0x0061f8b4; // bl 0x61fa24 inside TrafficPath::Update
 static constexpr uint64_t OFF_TRAFFIC_NODE_VIS         = 0x0061d25c; // TrafficNode::IsVisibleOrNear(payload)
@@ -202,12 +212,18 @@ struct AiSlot {
     float lane_pref, lane_cur, sep_bias, ground_dz;
     Vec3f last_rail_pos;
     bool rail_pos_valid, non_rail, wheels_inited, refresh_transform, rendered, ground_inited, rail_detached;
+    uint32_t visual_epoch, paint_epoch; // GT invalidation, sampled between joined worker passes
+    bool instanced_last; // transition back to the live node hierarchy
+    float inst_dist2;     // camera distance, separate from simulation/LOD distance
+    uint32_t native_pose_tick;
+    void* native_pose_model;
     uint16_t ordinal;      // 1..N
     uint16_t wave;
     SimTier  tier;
     uint8_t  want_rail;
     uint8_t  in_frustum;
     uint8_t  selected_for_render;
+    bool     visible_this_pass; // only affects queue/MT-2, never simulation or map tween
     uint8_t  ever_visible;
     uint8_t  allow_shadow;
     uint8_t  allow_refl;
@@ -246,11 +262,12 @@ struct AiSlot {
     float    fade_alpha;   // 1.0 = opaque fast path; (0.0, 1.0) = proximity-fading no-collision vehicle
 };
 
-static constexpr int MAX_TRACKED_AI      = 2048;
-static constexpr int HASH_CAP            = 4096; // power of 2
-static constexpr int LIVE_ENT_CAP        = 16384; // power of 2 (handles 2048 cars + dense track entities like Venice)
+static constexpr int MAX_TRACKED_AI      = 16384;
+static constexpr int HASH_CAP            = 32768; // power of 2 (2x load factor for 16384 racers)
+static constexpr int LIVE_ENT_CAP        = 65536; // power of 2 (handles 16384 cars + dense track entities like Venice)
 static int g_native_grid_spots = 8;
 static void* g_player_racer = nullptr;
+static void* g_focused_racer = nullptr;
 static bool g_in_restart = false;
 static bool g_restart_block_non_grid_phys = false;
 static int32_t g_cur_race_mode = -1;
@@ -270,6 +287,10 @@ static RaceTweaksConfig g_race_cfg{};
 static EngineConfig     g_frame_ecfg{};
 static bool             g_active_quickrace = false;
 static bool             g_race_started     = false;
+static bool             g_traffic_started  = false;
+static bool             g_traffic_hooked   = false;
+static uint64_t         g_traffic_report_ms, g_traffic_update_us;
+static unsigned         g_traffic_updates;
 static bool             g_player_finished  = false;
 static uint32_t         g_race_elapsed_ms  = 0;
 static uint32_t         g_sim_tick         = 0;
@@ -284,14 +305,18 @@ static uint32_t         g_hud_text_stamp   = 0;
 static int              g_spawned_ai_total = 0;
 static int              g_ai_count         = 0;
 static AiSlot           g_ai[MAX_TRACKED_AI];
+// Index caches never own a racer. Reject re-use across registration/removal,
+// restart and release, including reuse of the same heap addresses.
+static uint32_t g_roster_epoch = 1;
+static inline void invalidate_visual(AiSlot& a) { ++a.visual_epoch; }
 
 // O(1) open-addressing hash tables
 static void*   g_ctrl_keys[HASH_CAP];
-static int16_t g_ctrl_vals[HASH_CAP];
+static int32_t g_ctrl_vals[HASH_CAP];
 static void*   g_racer_keys[HASH_CAP];
-static int16_t g_racer_vals[HASH_CAP];
+static int32_t g_racer_vals[HASH_CAP];
 static void*   g_veh_keys[HASH_CAP];
-static int16_t g_veh_vals[HASH_CAP];
+static int32_t g_veh_vals[HASH_CAP];
 
 // Crash #2 guard: per-frame live entity hash set built from GameLevel+0x140..+0x148
 static void*    g_render_level = nullptr;
@@ -336,6 +361,27 @@ static thread_local void* g_rail_owner;
 static uint64_t g_last_frame_ms    = 0;
 static float    g_ema_frame_ms     = 16.6f;
 static float    g_adaptive_max_vis = 720.0f;
+static int g_last_fc_out;
+static bool g_last_fc_direct;
+// Publish settings only on the game thread. JNI already stores the pending
+// configuration under g_cfg_mu. Writing this copy from JNI races MT-2.
+static bool g_large_snapshot;
+static inline void refresh_large_flag() {
+    int threshold = g_frame_ecfg.large_race_threshold;
+    bool large = g_spawned_ai_total > threshold ||
+                 (g_active_quickrace && g_race_cfg.racers > threshold);
+    __atomic_store_n(&g_large_snapshot, large, __ATOMIC_RELAXED);
+}
+static inline void refresh_game_settings() {
+    g_frame_ecfg = ecfg_snapshot();
+    refresh_large_flag();
+    const auto& ec = g_frame_ecfg;
+    if (!ec.adaptive_vis_enabled || g_adaptive_max_vis > ec.max_vis_cars)
+        g_adaptive_max_vis = (float)ec.max_vis_cars;
+    else if (g_adaptive_max_vis < ec.min_vis_cars)
+        g_adaptive_max_vis = (float)ec.min_vis_cars;
+}
+
 static thread_local bool g_cur_allow_fx     = true;
 static thread_local bool g_cur_allow_lights = true;
 static uint64_t g_tele_last_ms     = 0;
@@ -371,12 +417,12 @@ struct ModelFadeEntry {
     uint32_t stamp;
     float    alpha;
 };
-static constexpr uint32_t FADE_MODEL_CAP  = 4096u; // power of 2 (supports 2048 simultaneous fading cars+riders)
+static constexpr uint32_t FADE_MODEL_CAP  = 65536u; // 16K cars + riders + 2K traffic
 static ModelFadeEntry     g_fade_model_tab[FADE_MODEL_CAP];
 static uint32_t           g_fade_model_stamp  = 1u;
 static int                g_fade_model_active = 0;
 
-static constexpr uint32_t FADE_ITEM_BUCKETS = 1024u; // 1024 x 8 = 8192 slots (1 cache line per bucket)
+static constexpr uint32_t FADE_ITEM_BUCKETS = 16384u; // 131072 slots, one cache line per bucket
 static constexpr uint32_t FADE_ITEM_WAYS    = 8u;
 static constexpr uint64_t FADE_PTR_MASK     = 0x0000FFFFFFFFFFFFULL;
 static uint64_t           g_fade_item_tab[FADE_ITEM_BUCKETS * FADE_ITEM_WAYS];
@@ -392,7 +438,8 @@ struct EntityFadeState {
     uint32_t stamp;
     uint8_t  nocoll_locked;
 };
-static constexpr uint32_t TRAF_FADE_CAP  = 256u; // TrafficManager pool hard cap is 128
+static constexpr uint32_t TRAF_FADE_CAP  = 8192u;
+static_assert(TRAF_FADE_CAP>=2*a8car::MaxTraffic && !(TRAF_FADE_CAP&(TRAF_FADE_CAP-1)));
 static constexpr uint32_t SMALL_FADE_CAP = 128u; // Non-large race AI cap <= 64
 static EntityFadeState g_traf_fade_tab[TRAF_FADE_CAP];
 static EntityFadeState g_small_fade_tab[SMALL_FADE_CAP];
@@ -572,6 +619,8 @@ struct TrackBoundsCache {
     bool  valid           = false;
     bool  logged          = false;
     bool  has_all_rp      = false;
+    bool  has_route       = false;
+    int   width = 0, height = 0;
     bool  has_hm_world    = false;
     bool  hud_map_cleaned = false;
     float minX = 0.f, maxX = 0.f, minY = 0.f, maxY = 0.f, minZ = 0.f, maxZ = 0.f;
@@ -1684,8 +1733,9 @@ static void apply_equal_fork_routing(void* ctrl, float lookahead_m) {
 // ============================================================================
 // Traffic Multi-Lane Spread: Wall-Aware Road-Width Prober & Per-Node Lane State
 // ============================================================================
-static constexpr uint32_t TRAF_WIDTH_CAP = 4096; // power of 2
-static constexpr uint32_t TRAF_NODE_CAP  = 4096; // power of 2
+static constexpr uint32_t TRAF_WIDTH_CAP = 8192;
+static constexpr uint32_t TRAF_NODE_CAP  = 16384;
+static_assert(!(TRAF_WIDTH_CAP&(TRAF_WIDTH_CAP-1)) && !(TRAF_NODE_CAP&(TRAF_NODE_CAP-1)));
 
 struct TrafWidthSample {
     const void* path;
@@ -1735,6 +1785,9 @@ static void reset_traffic_state() {
         g_traf_gen_stamp = 1;
     }
     g_traf_node_seq = 0;
+    g_traffic_started=false;
+    g_traffic_report_ms=g_traffic_update_us=g_traffic_updates=0;
+    a8car::trafficTrace={};
     g_traf_tele_ms = 0;
     g_traf_tele_frames = 0;
 }
@@ -2227,6 +2280,7 @@ static void report_load() {
 }
 
 static void reset_race_state(bool restart = false) {
+    ++g_roster_epoch;
     if (!restart) a8hud::reset_widgets();
     a8cheat::reset(restart);
     g_load = {};
@@ -2242,7 +2296,10 @@ static void reset_race_state(bool restart = false) {
     reset_ground_probes();
     reset_fork_routing();
     reset_traffic_state();
+    a8audit::reset_gt();
+    a8car::reset();
     a8hud::reset_markers();
+    g_focused_racer = nullptr;
     if (!restart) {
         g_active_quickrace = false;
         g_player_racer = nullptr;
@@ -2279,7 +2336,7 @@ static void reset_race_state(bool restart = false) {
     g_ai_count         = 0;
     g_rail_override    = 0;
     g_last_frame_ms    = 0;
-    g_frame_ecfg       = ecfg_snapshot();
+    refresh_game_settings();
     g_ema_frame_ms     = 16.6f;
     g_adaptive_max_vis = (float)g_frame_ecfg.max_vis_cars;
     g_tele_last_ms     = 0;
@@ -2364,7 +2421,8 @@ static void on_quickrace_launched(const RaceTweaksConfig& snap, int32_t mode = -
         g_tkd_victim_limit = 6;
     }
     g_active_quickrace = true;
-    if (snap.racers > ecfg_snapshot().large_race_threshold) {
+    refresh_large_flag();
+    if (snap.racers > g_frame_ecfg.large_race_threshold) {
         uint64_t now = mono_us();
         g_load.launch = g_quickrace_select && now - g_quickrace_select < 120000000ULL
                       ? g_quickrace_select : now;
@@ -2372,33 +2430,51 @@ static void on_quickrace_launched(const RaceTweaksConfig& snap, int32_t mode = -
     g_quickrace_select = 0;
 }
 
-static void on_engine_config_updated() {
-    EngineConfig ec = ecfg_snapshot();
-    g_frame_ecfg = ec;
-    if (!ec.adaptive_vis_enabled) {
-        g_adaptive_max_vis = (float)ec.max_vis_cars;
-    } else {
-        if (g_adaptive_max_vis > (float)ec.max_vis_cars) g_adaptive_max_vis = (float)ec.max_vis_cars;
-        if (g_adaptive_max_vis < (float)ec.min_vis_cars) g_adaptive_max_vis = (float)ec.min_vis_cars;
+// JNI has already published g_ecfg. Consume it at the next GT boundary.
+static void on_engine_config_updated() { /* refresh_game_settings reads the next snapshot */ }
+
+static inline uint32_t effective_hidden_rail_div(const AiSlot& a, const EngineConfig& ec, bool allow_far_boost) {
+    if (ec.hidden_rail_div <= 1) return 1u;
+    uint32_t div = (uint32_t)ec.hidden_rail_div;
+    if (allow_far_boost && a.dist2 > 300.0f * 300.0f && div < 32u) div *= 2u;
+    if (g_ai_count > 2048) {
+        uint32_t scale = (uint32_t)((g_ai_count + 2047) / 2048);
+        if (scale > 4u) scale = 4u;
+        uint32_t scaled = div * scale;
+        if (scaled > 128u) scaled = 128u;
+        div = scaled;
     }
+    return div;
 }
 
 static inline uint32_t visible_rail_div(const AiSlot& a, const EngineConfig& ec) {
     if (ec.vis_rail_div <= 1 || !a.want_rail) return 1u;
-    const float far_d = (float)ec.vis_rail_far_m;
-    if (a.dist2 < far_d * far_d) return 1u;
+    float far_d = (float)ec.vis_rail_far_m;
+    if (g_last_vis_cnt > 2048) {
+        float cap_d = a8fc::is_freecam_enabled() ? 40.0f : 65.0f;
+        if (far_d > cap_d) far_d = fmaxf(cap_d, far_d * 0.45f);
+    }
+    if (far_d > 0.0f && a.dist2 < far_d * far_d) return 1u;
     uint32_t div = (uint32_t)ec.vis_rail_div;
-    const float ultra_d = far_d * 3.0f;
-    if (a.dist2 >= ultra_d * ultra_d) {
-        div *= 2u;
-        if (div > 16u) div = 16u;
+    if (far_d > 0.0f) {
+        const float ultra_d = far_d * 3.0f;
+        if (a.dist2 >= ultra_d * ultra_d) {
+            div *= 2u;
+        }
+    }
+    if (g_last_vis_cnt > 1024) {
+        uint32_t crowd = (uint32_t)((g_last_vis_cnt + 1023) / 1024);
+        if (crowd > 6u) crowd = 6u;
+        div *= crowd;
+        if (div > 24u) div = 24u;
+    } else if (div > 16u) {
+        div = 16u;
     }
     return div;
 }
 
 static inline bool is_large_race() {
-    int thresh = ecfg_snapshot().large_race_threshold;
-    return g_spawned_ai_total > thresh || (g_active_quickrace && g_race_cfg.racers > thresh);
+    return __atomic_load_n(&g_large_snapshot, __ATOMIC_RELAXED);
 }
 
 static inline int find_by_racer(const void* racer) {
@@ -2423,7 +2499,7 @@ static inline void index_racer(void* racer, int idx) {
         uint32_t slot = (h + step) & (HASH_CAP - 1);
         if (g_racer_keys[slot] == nullptr || g_racer_keys[slot] == racer) {
             g_racer_keys[slot] = racer;
-            g_racer_vals[slot] = (int16_t)idx;
+            g_racer_vals[slot] = (int32_t)idx;
             return;
         }
     }
@@ -2436,7 +2512,7 @@ static inline void index_veh(void* veh, int idx) {
         uint32_t slot = (h + step) & (HASH_CAP - 1);
         if (g_veh_keys[slot] == nullptr || g_veh_keys[slot] == veh) {
             g_veh_keys[slot] = veh;
-            g_veh_vals[slot] = (int16_t)idx;
+            g_veh_vals[slot] = (int32_t)idx;
             return;
         }
     }
@@ -2530,6 +2606,7 @@ static void hook_VehSetPhys(void* veh, bool enable) {
         int idx = find_by_veh(veh);
         if (idx >= 0) {
             auto& a = g_ai[idx];
+            invalidate_visual(a);
             if (enable && (a.eliminated || (g_cur_race_mode == 1 && !racer_is_visible_entity(a.racer)))) {
                 ++g_elim_phys_blocked;
                 return;
@@ -2545,9 +2622,10 @@ static void hook_VehSetPhys(void* veh, bool enable) {
 }
 
 static void hook_VehSetRailPhys(void* veh, bool is_rail) {
-    if (veh && is_large_race() && !g_in_restart && ecfg_snapshot().detach_rail_bullet) {
+    if (veh && is_large_race() && !g_in_restart) {
         int idx = find_by_veh(veh);
-        if (idx >= 0 && !g_ai[idx].non_rail && !protected_racer(g_ai[idx].racer)) {
+        if (idx >= 0 && (racer_is_physical(g_ai[idx].racer) || !is_rail)) invalidate_visual(g_ai[idx]);
+        if (g_frame_ecfg.detach_rail_bullet && idx >= 0 && !g_ai[idx].non_rail && !protected_racer(g_ai[idx].racer)) {
             auto& a = g_ai[idx];
             if (a.eliminated || (g_cur_race_mode == 1 && !racer_is_visible_entity(a.racer))) {
                 if (*(uint8_t*)((char*)veh + 0x1f0) != 0) {
@@ -2582,6 +2660,7 @@ static int register_racer_only(void* racer, bool is_parked, int ai_idx) {
     if (existing >= 0) return existing;
     if (g_ai_count >= MAX_TRACKED_AI) return -1;
     int idx = g_ai_count++;
+    ++g_roster_epoch;
     auto& a = g_ai[idx];
     memset(&a, 0, sizeof(a));
     a.racer               = racer;
@@ -2591,6 +2670,7 @@ static int register_racer_only(void* racer, bool is_parked, int ai_idx) {
     a.tier                = is_parked ? SimTier::Parked : SimTier::Physical;
     a.want_rail           = is_parked ? 1 : 0;
     a.selected_for_render = is_parked ? 0 : 1;
+    a.visible_this_pass = true;
     a.ever_visible        = is_parked ? 0 : 1;
     a.allow_shadow        = is_parked ? 0 : 1;
     a.allow_refl          = (ai_idx < 8) ? 1 : 0;
@@ -2611,8 +2691,18 @@ static inline void* get_focused_racer() {
     return ((void*(*)(void*))(g_base + OFF_GAMELEVEL_GET_FOCUSED))(gl);
 }
 
-static bool protected_racer(const void* racer) {
-    return !racer || racer == g_player_racer || racer == get_focused_racer();
+static inline void refresh_focused_racer() {
+    void* next = get_focused_racer();
+    if (next != g_focused_racer) {
+        int old = find_by_racer(g_focused_racer), current = find_by_racer(next);
+        if (old >= 0) invalidate_visual(g_ai[old]);
+        if (current >= 0) invalidate_visual(g_ai[current]);
+        g_focused_racer = next;
+    }
+}
+
+static inline bool protected_racer(const void* racer) {
+    return !racer || racer == g_player_racer || racer == g_focused_racer;
 }
 
 static int managed_idx(void* racer) {
@@ -2654,7 +2744,7 @@ static int find_or_link_ctrl(void* ctrl, void* racer) {
             idx = find_by_racer(racer);
             if (idx < 0 || g_ai[idx].racer != racer) return -1;
             g_ctrl_keys[slot] = ctrl;
-            g_ctrl_vals[slot] = (int16_t)idx;
+            g_ctrl_vals[slot] = (int32_t)idx;
             g_ai[idx].ctrl = ctrl;
         }
         return idx;
@@ -2821,7 +2911,9 @@ static void* hook_CreateAIRacer(
     }
 
     if (racer && !g_in_restart && racer != g_player_racer) {
+        refresh_focused_racer();
         ++g_spawned_ai_total;
+        if (g_spawned_ai_total == g_frame_ecfg.large_race_threshold+1) refresh_large_flag();
         bool park = large && ai_idx >= g_native_grid_spots && !protected_racer(racer);
         int idx = register_racer_only(racer, park, ai_idx);
         if (idx >= 0 && park) racer_set_rail_physics(racer, true);
@@ -2861,6 +2953,10 @@ using FnCarVisSetDecal = void(*)(void* self, uint64_t paint_info, const void* de
 static FnCarVisSetDecal orig_CarVisSetDecal = nullptr;
 
 static void hook_CarVisSetDecal(void* self, uint64_t paint_info, const void* decal_name) {
+    if (self && g_race_started && is_large_race()) {
+        int i = find_by_racer(a8audit::at<void*>(self,0x1c8));
+        if (i >= 0) invalidate_visual(g_ai[i]);
+    }
     if (g_creating_ai_idx >= 0 && (is_large_race() || (g_in_tkd_create_victims && g_tkd_victim_limit > 24)) &&
         decal_name && *(void* const*)decal_name != nullptr) {
         if (g_race_ai_decals >= ecfg_snapshot().decal_ai_limit) {
@@ -2891,6 +2987,7 @@ static void hook_Shutdown(void* self) {
 }
 
 static void hook_RaceSetupRelease(void* self) {
+    ++g_roster_epoch;
     clear_detached_rail_flags();
     if (!g_in_restart && (g_spawned_ai_total > 0 || g_active_quickrace)) {
         ENG_DIAG("RaceSetupSP::Release -> clearing 1024-racer engine state (was %d AI)", g_spawned_ai_total);
@@ -2922,6 +3019,7 @@ static void hook_EliminateRacer(void* gm, void* info, uint8_t is_elim, uint8_t f
             int idx = find_by_racer(racer);
             if (idx >= 0) {
                 auto& a = g_ai[idx];
+                invalidate_visual(a);
                 a.eliminated = 1;
                 a.want_rail  = 0;
                 if (!was_phys) {
@@ -2952,6 +3050,7 @@ using FnRemoveRacer = void(*)(void* self, void* racer);
 static FnRemoveRacer orig_RemoveRacer = nullptr;
 
 static void hook_RemoveRacer(void* self, void* racer) {
+    ++g_roster_epoch;
     if (!g_in_restart && is_large_race() && racer) {
         int idx = find_by_racer(racer);
         if (idx >= 0) {
@@ -2965,6 +3064,8 @@ static void hook_RemoveRacer(void* self, void* racer) {
             a.want_rail = 0;
             a.selected_for_render = 0;
             a.ever_visible        = 0;
+            invalidate_visual(a);
+            a.instanced_last = false;
             a.racer               = nullptr;
             a.ctrl                = nullptr;
             a.vis_cached          = nullptr;
@@ -2987,7 +3088,7 @@ static void hook_AddRacerForInteraction(void* self, const void* racer) {
         if (racer != focused && racer != g_player_racer) {
             void** beg = *(void***)((char*)self + 0x20);
             void** end = *(void***)((char*)self + 0x28);
-            if (beg && end > beg && (end - beg) >= ecfg_snapshot().ai_interact_cap) {
+            if (beg && end > beg && (end - beg) >= g_frame_ecfg.ai_interact_cap) {
                 return;
             }
         }
@@ -3040,6 +3141,7 @@ using FnUpdateHudText = void(*)(void* gmr);
 static FnUpdateHudText orig_UpdateHudText = nullptr;
 
 static void hook_UpdateFlyingHUDText(void* gmr) {
+    if (a8hud::skip_flying(gmr)) return;
     if (g_in_restart || !is_large_race() || !gmr) {
         orig_UpdateHudText(gmr);
         return;
@@ -3146,7 +3248,7 @@ static void schedule_active_bubble(void* gameMode, uint32_t dt) {
     const Vec3f* player = entity_get_pos(g_player_racer);
     if (!valid_pos(fpos) || !valid_pos(player)) return;
 
-    const EngineConfig ec = ecfg_snapshot();
+    const EngineConfig& ec = g_frame_ecfg;
     // Adaptive Bullet solid-car bubble budget driven by EngineConfig
     int base_phys = ec.max_phys_cars;
     int max_phys = base_phys;
@@ -3188,12 +3290,43 @@ static void schedule_active_bubble(void* gameMode, uint32_t dt) {
     int   phys_idx[512];
     Vec3f phys_pos[512];
     int   phys_cnt = 0;
+    Vec3f sref = *fpos;
+    a8fc::Vec3 camera{};
+    if (a8fc::get_freecam_pos(&camera)) sref = {camera.x,camera.y,camera.z};
+    // 4d81fc returns racer+48 for both concrete vtables. Only immutable
+    // snapshots on workers. Retirement, Bullet, separation and wake order
+    // remain serialized. Re-read vehicles modified by the first pass.
+    struct Sample { Vec3f pos; float d2; bool direct,visible,physical; };
+    static Sample samples[MAX_TRACKED_AI];
+    const bool parallel=ec.mt_worker_enabled && g_ai_count>=256 &&
+        a8audit::at<uintptr_t>((void*)g_base,0x27e1390+0xa0)==g_base+0x4d81fc &&
+        a8audit::at<uintptr_t>((void*)g_base,0x27e05f8+0xa0)==g_base+0x4d81fc &&
+        a8audit::at<uint64_t>((void*)g_base,0x4d81fc)==0xd65f03c091012000ULL;
+    if (parallel) a8mt::parallel_for(g_ai_count,128,[&](int,int lo,int hi) {
+        for (int i=lo;i<hi;++i) {
+            auto& d=samples[i];
+            void* r=g_ai[i].racer;
+            d.direct=false;
+            if (!r || r==focused || r==g_player_racer) continue;
+            auto vt=a8audit::at<uintptr_t>(r,0);
+            if (vt!=g_base+0x27e1390 && vt!=g_base+0x27e05f8) continue;
+            d.direct=true;
+            d.visible=racer_is_visible_entity(r);
+            if (!d.visible) continue;
+            d.physical=racer_is_physical(r);
+            d.pos=a8audit::at<Vec3f>(r,0x48);
+            float x=d.pos.x-sref.x,y=d.pos.y-sref.y,z=d.pos.z-sref.z;
+            d.d2=x*x+y*y+z*z;
+        }
+    });
     for (int i = 0; i < g_ai_count; ++i) {
         auto& a = g_ai[i];
         if (!a.racer || a.racer == focused || a.racer == g_player_racer) continue;
         // Retire any AI car hidden by GameModeEliminationSP (Entity::SetVisible(false))
         // and guarantee its Bullet rigid body is completely removed!
-        if (!racer_is_visible_entity(a.racer)) {
+        auto& sample=samples[i];
+        const bool direct=parallel && sample.direct;
+        if (!(direct ? sample.visible : racer_is_visible_entity(a.racer))) {
             if (a.ctrl) *(float*)((char*)a.ctrl + 0x218) = 0.0f;
             if (racer_is_physical(a.racer) || *(uint8_t*)((char*)a.racer + 0x235) != 0) {
                 racer_force_disable_physics(a.racer);
@@ -3207,10 +3340,12 @@ static void schedule_active_bubble(void* gameMode, uint32_t dt) {
             a.want_rail           = 0;
             a.selected_for_render = 0;
             a.ever_visible        = 0;
+            invalidate_visual(a);
             a.eliminated          = 1;
             continue;
         }
-        if (a.tier == SimTier::Finished || !racer_is_physical(a.racer)) continue;
+        if (a.tier == SimTier::Finished || !(direct ? sample.physical : racer_is_physical(a.racer))) continue;
+        sample.direct=false; // physical/parked may switch in this pass
         if (a.tier == SimTier::Parked && !a.non_rail) {
             racer_set_rail_physics(a.racer, true);
             ++g_reparked;
@@ -3282,18 +3417,13 @@ static void schedule_active_bubble(void* gameMode, uint32_t dt) {
             a.tier == SimTier::Finished || a.eliminated) continue;
         a.out_frustum_ms = a.in_frustum ? 0u : a.out_frustum_ms + clamped_dt;
 
-        const Vec3f* p = entity_get_pos(a.racer);
+        const auto& sample=samples[i];
+        bool direct=parallel && sample.direct;
+        const Vec3f* p = direct ? &sample.pos : entity_get_pos(a.racer);
         if (!valid_pos(p)) continue;
-        Vec3f sref = *fpos;
-        a8fc::Vec3 fc_sv{};
-        if (a8fc::get_freecam_pos(&fc_sv)) sref = { fc_sv.x, fc_sv.y, fc_sv.z };
-        float dx = p->x - sref.x;
-        float dy = p->y - sref.y;
-        float dz = p->z - sref.z;
-        float d2 = dx * dx + dy * dy + dz * dz;
+        float d2 = direct ? sample.d2 : distance2(*p,sref);
         a.dist2 = d2;
-
-        bool phys = racer_is_physical(a.racer);
+        bool phys = direct ? sample.physical : racer_is_physical(a.racer);
         if (phys && a.tier != SimTier::Parked) {
             if (a.tier != SimTier::Physical) {
                 a.phys_enter_ms = g_race_elapsed_ms;
@@ -3317,7 +3447,9 @@ static void schedule_active_bubble(void* gameMode, uint32_t dt) {
             }
         } else {
             if (a.tier == SimTier::Parked) {
-                uint32_t release_ms = (uint32_t)a.wave * (uint32_t)ec.wave_release_ms;
+                uint32_t wave_scale = (g_ai_count > 2048) ? (uint32_t)((g_ai_count + 2047) / 2048) : 1u;
+                uint32_t eff_wave   = (a.wave > 0u) ? (1u + ((uint32_t)(a.wave - 1u) / wave_scale)) : 0u;
+                uint32_t release_ms = eff_wave * (uint32_t)ec.wave_release_ms;
                 if (g_race_elapsed_ms >= release_ms) {
                     a.lane_ms = g_race_elapsed_ms - clamped_dt;
                     a.tier           = SimTier::VisibleRail;
@@ -3329,9 +3461,9 @@ static void schedule_active_bubble(void* gameMode, uint32_t dt) {
                 a.tier = (a.selected_for_render && d2 <= FAR_R2) ? SimTier::VisibleRail : SimTier::HiddenRail;
                 a.want_rail = 1;
 
-                bool rail_ready = a.ctrl && (*(float*)((char*)a.ctrl + 0x218) > 0.0f);
                 bool can_switch = g_race_elapsed_ms - a.last_switch_ms >= 600u;
-                if (complete && rail_ready && can_switch) {
+                if (complete && can_switch && (a.in_frustum ? d2<WAKE_R2 : d2<BEHIND_DEMOTE_R2) &&
+                    a.ctrl && (*(float*)((char*)a.ctrl + 0x218) > 0.0f)) {
                     bool in_ahead    = (a.in_frustum && d2 < WAKE_R2);
                     bool behind_near = (!a.in_frustum && d2 < BEHIND_DEMOTE_R2);
                     if (in_ahead || behind_near) {
@@ -3393,8 +3525,117 @@ static void schedule_active_bubble(void* gameMode, uint32_t dt) {
     }
 }
 
+// Timers wrap the original calls, never replace sorting, audio or physics.
+// setupVis may be outside GameLevel::Update. Count it over the render
+// window as well, with separate in-Update hit counts to avoid double counting.
+struct UpdateBreak {
+    uint64_t us[5], in_us[5];
+    uint32_t calls[5], gmLookups, gmFast;
+};
+static UpdateBreak g_break{};
+static uint32_t g_break_hooks;
+static thread_local bool g_measuring_update;
+static thread_local void* g_measuring_gm;
+static thread_local void** g_current_row;
+static void (*orig_setup_vis)(void*);
+static void (*orig_normal_sort)(void*, void*, void*);
+static void (*orig_sound_scan)();
+static void (*orig_l110)(void*);
+static void* (*orig_find_row)(void*, void*);
+
+template<unsigned I, class F, class... Args>
+static inline void timed_update_call(F fn, Args... args) {
+    if (!is_large_race() || g_in_restart) return fn(args...);
+    uint64_t t0 = mono_us();
+    fn(args...);
+    uint64_t dt = mono_us() - t0;
+    g_break.us[I] += dt;
+    if (g_measuring_update) g_break.in_us[I] += dt;
+    ++g_break.calls[I];
+}
+#include "a8pp_update_fast.h"
+static void timed_setup_vis(void* v) { timed_update_call<0>(FastUpdate::setup, v); }
+static void timed_normal_sort(void* b, void* e, void* cmp) {
+    timed_update_call<1>(orig_normal_sort, b, e, cmp);
+}
+static void timed_sound_scan() { timed_update_call<2>(FastUpdate::sound); }
+static void timed_l110(void* level) { timed_update_call<3>(FastUpdate::l110, level); }
+
+// BLR x8 -> BL near relay -> BR x16. Forward the actual virtual target
+// in x1 before entering C++, so the clock cannot clobber x8.
+extern "C" __attribute__((used,visibility("hidden")))
+void a8_wait_timed(void* world, void (*wait)(void*)) {
+    timed_update_call<4>(wait, world);
+}
+__attribute__((naked)) static void wait_relay() {
+    asm volatile("mov x1, x8\n" "b a8_wait_timed\n");
+}
+
+// a42eb8..a43120 iterates the same vector as a44cc8. Use ONLY the
+// currently verified AI row, never cache a rank across a sort. Native
+// a44ccc has a special case for the ghost at +d0. Leave it untouched.
+static void* hook_find_row(void* gm, void* racer) {
+    if (gm && gm == g_measuring_gm) {
+        ++g_break.gmLookups;
+        if (g_current_row && racer && g_cur_race_mode == 0 && !g_in_restart &&
+            racer != *(void**)((char*)gm+0xd0) && racer != *(void**)((char*)gm+0x118)) {
+            uintptr_t b = *(uintptr_t*)((char*)gm+0xb8);
+            uintptr_t e = *(uintptr_t*)((char*)gm+0xc0);
+            uintptr_t p = (uintptr_t)g_current_row;
+            if (p >= b && p < e && !((p-b)&7u)) {
+                void* row = *g_current_row;
+                if (row && *(void**)row == racer && managed_idx(racer) >= 0) {
+                    ++g_break.gmFast;
+                    return row;
+                }
+            }
+        }
+    }
+    return orig_find_row(gm, racer);
+}
+
+static void install_update_probes(uintptr_t base) {
+    struct Site { unsigned off, word; void* fn; void** out; };
+    Site sites[] = {
+        {0xafe260, 0x97e92e59, (void*)timed_setup_vis, (void**)&orig_setup_vis},
+        {0xa5c464, 0x940073fa, (void*)timed_normal_sort, (void**)&orig_normal_sort},
+        {0x9eb2cc, 0x9400039e, (void*)timed_sound_scan, (void**)&orig_sound_scan},
+        {0x9eb0c8, 0x940001ac, (void*)timed_l110, (void**)&orig_l110},
+        {0x9eb044, 0xd63f0100, (void*)wait_relay, nullptr}
+    };
+    for (unsigned i=0; i<5; ++i) {
+        const auto& s = sites[i];
+        auto* pc = (uint32_t*)(base+s.off);
+        if (*pc == s.word && (i != 4 || (pc[-1]==0xf9402108 && pc[-2]==0xaa1503e0)) &&
+            a8hook::install_short_call(pc, s.fn, s.out)) g_break_hooks |= 1u<<i;
+    }
+    // CBZ -> +16 and B.EQ -> +72 both land OUTSIDE the relocated 16 bytes.
+    const uint32_t pro[] = {0xf9406808,0xb4000068,0xeb01011f,0x540001e0};
+    void* lookup = (void*)(base+0xa44cc8);
+    if (memcmp(lookup,pro,sizeof(pro))==0 &&
+        *(uint32_t*)(base+0xa42eb8)==0xa94bea79 &&
+        a8hook::install_hook(lookup,(void*)hook_find_row,(void**)&orig_find_row))
+        g_break_hooks |= 32u;
+    ENG_DIAG("UpdBreak: hooks=0x%x (want 0x3f)", g_break_hooks);
+}
+
+static void log_update_break(float perFrame) {
+    const auto& u = g_break;
+    ENG_DIAG("UpdBreak: setupVis=%.3f normalSort=%.3f soundScan=%.3f l110=%.3f btWait=%.3f "
+             "updPerTick=%.3f ticksPerRender=%.3f calls=%u/%u/%u/%u/%u "
+             "inUpdMs=%.3f/%.3f/%.3f/%.3f/%.3f gmFast=%u/%u hooks=0x%x fast(setup/sound/l110)=%u/%u/%u prefix/full=%u/%u",
+             u.us[0]*perFrame,u.us[1]*perFrame,u.us[2]*perFrame,u.us[3]*perFrame,u.us[4]*perFrame,
+             g_upd_ticks ? g_prof_upd_us*0.001/g_upd_ticks : 0.0,
+             g_tele_frames ? (double)g_upd_ticks/g_tele_frames : 0.0,
+             u.calls[0],u.calls[1],u.calls[2],u.calls[3],u.calls[4],
+             u.in_us[0]*perFrame,u.in_us[1]*perFrame,u.in_us[2]*perFrame,
+             u.in_us[3]*perFrame,u.in_us[4]*perFrame,u.gmFast,u.gmLookups,g_break_hooks,
+             FastUpdate::setupCount,FastUpdate::soundCount,FastUpdate::inactiveCount,
+             FastUpdate::prefixCount,FastUpdate::sortCount);
+}
+
 static void hook_GameModeUpdate(void* gameMode, uint32_t dt) {
-    g_frame_ecfg = ecfg_snapshot();
+    refresh_focused_racer();
     uint64_t t0 = is_large_race() ? mono_us() : 0;
     if (gameMode && !g_in_restart) {
         void* player = *(void**)((char*)gameMode + 0x118);
@@ -3410,14 +3651,23 @@ static void hook_GameModeUpdate(void* gameMode, uint32_t dt) {
         schedule_active_bubble(gameMode, dt);
         if (g_race_started && !g_in_restart) {
             service_widths();
-            if (ecfg_snapshot().rail_ground_snap) service_ground_probes();
+            if (g_frame_ecfg.rail_ground_snap) service_ground_probes();
         }
         g_prof_sched_us += (mono_us() - ts);
     }
     if (g_active_quickrace && g_race_cfg.traffic > 0 && !g_in_restart) {
+        // schedule_active_bubble only runs with tracked AI. Observe the
+        // same GO byte independently for solo and small Quick Races.
+        if(gameMode && *((uint8_t*)gameMode+0xe0)) g_traffic_started=true;
         service_traffic_widths();
     }
+    auto* saved_gm = g_measuring_gm;
+    auto** saved_row = g_current_row;
+    g_current_row = nullptr;
+    g_measuring_gm = t0 && !g_in_restart && g_race_started ? gameMode : nullptr;
     orig_GameModeUpdate(gameMode, dt);
+    g_measuring_gm = saved_gm;
+    g_current_row = saved_row;
     if (t0) g_prof_gm_us += (mono_us() - t0);
 }
 
@@ -3484,6 +3734,34 @@ static void hook_GmSlot2e8(void* gameMode, void* info, uint32_t dt) {
     orig_GmSlot2e8(gameMode, info, dt);
 }
 
+// a67980 was BLR x8 with x0=gmr. Forward any other virtual
+// implementation verbatim. Never cache the displayed rank itself.
+extern "C" __attribute__((used,visibility("hidden")))
+void a8_focus_rank(void* gmr,void (*native)(void*)) {
+    using a8audit::at;
+    if(!FastUpdate::on() || !gmr || uintptr_t(native)!=g_base+0xa67788) return native(gmr);
+    auto gm=at<char*>(gmr,0xdc58);
+    auto player=at<void*>(gmr,0xdc60);
+    if(!gm || !player || !at<void*>(gm,0)) return native(gmr);
+    auto results=gm+0x150;
+    // Only inspect +150 after identifying the concrete getter.
+    if(at<uintptr_t>(at<void*>(gm,0),0x180)!=g_base+0xa5d0ec) return native(gmr);
+    uintptr_t b=at<uintptr_t>(results,8),e=at<uintptr_t>(results,16);
+    if(e<b || e-b>24*(MAX_TRACKED_AI+16)) return native(gmr);
+    unsigned n=(e-b)/24;
+    auto* rows=FastUpdate::normal_rows(gm,results,n);
+    if(!rows) return native(gmr);
+    static unsigned hint;
+    if(hint>=n || at<void*>(rows+24*hint,0)!=player) {
+        hint=0;
+        while(hint<n && at<void*>(rows+24*hint,0)!=player) ++hint;
+    }
+    *(unsigned*)((char*)gmr+0xf0)=hint<n?at<unsigned>(rows+24*hint,0x10):0;
+}
+__attribute__((naked)) static void focus_rank_relay() {
+    asm volatile("mov x1, x8\n" "b a8_focus_rank\n");
+}
+
 // GameModeRendererBase::Update (0x00A678E4): profiler wrapper (inside GameModeBase::Update)
 using FnGmrUpdate = void(*)(void* gmr, uint32_t dt);
 static FnGmrUpdate orig_GmrUpdate = nullptr;
@@ -3506,7 +3784,6 @@ static void hook_GmrCountActive(void* gmr) {
 
 // glShaderSource GOT hook (0x028C1438):
 // Patches `hud_map.xml` & `hud_map_icon.xml` radial edge fade:
-//   `if (r > 0.75)` -> `if (r > 0.75 && abs(fragmentScreenPos.z) < 0.45)`
 // Non-overview mode has |z_ndc| < 0.25 -> keeps exact vanilla radial edge fade.
 // Overview mode places cam.z = midZ + 7000 (near=-10000, far=+10000) so |z_ndc| ~ 0.70
 // -> disables edge alpha fade cleanly for both track and icons with zero shader reload!
@@ -3528,7 +3805,7 @@ static void hook_glShaderSource(uint32_t shader, int32_t count, const char* cons
         orig_glShaderSource(shader, count, strings, lengths);
         return;
     }
-    static constexpr const char kMarker[] = "fragmentScreenPos";
+    static constexpr const char kMarker[] = "length(fragmentScreenPos.xy)";
     static constexpr const char kTarget[] = "if (r > 0.75)";
     // Only bypass radial edge fade for the orthographic Overview minimap camera (clip.w == 1.0
     // and 0.45 < |clip.z| < 0.99). Never bypass for the main 3D perspective camera (clip.w != 1.0),
@@ -3538,7 +3815,7 @@ static void hook_glShaderSource(uint32_t shader, int32_t count, const char* cons
     static constexpr size_t kTargetLen = sizeof(kTarget) - 1u;
     static constexpr size_t kReplLen   = sizeof(kRepl) - 1u;
 
-    bool has_marker = false;
+    bool has_marker = false, diffuse = false, output = false;
     int match_idx = -1;
     const char* match_pos = nullptr;
     size_t match_chunk_len = 0;
@@ -3548,6 +3825,8 @@ static void hook_glShaderSource(uint32_t shader, int32_t count, const char* cons
         if (!s) continue;
         size_t len = (lengths && lengths[i] >= 0) ? (size_t)lengths[i] : strlen(s);
         if (!has_marker && mem_find_str(s, len, kMarker, kMarkerLen)) has_marker = true;
+        diffuse |= mem_find_str(s,len,"samplerDiffuseMap",sizeof("samplerDiffuseMap")-1)!=nullptr;
+        output |= mem_find_str(s,len,"finalColor * r",sizeof("finalColor * r")-1)!=nullptr;
         if (match_idx < 0) {
             const char* p = mem_find_str(s, len, kTarget, kTargetLen);
             if (p) {
@@ -3558,7 +3837,7 @@ static void hook_glShaderSource(uint32_t shader, int32_t count, const char* cons
         }
     }
 
-    if (!has_marker || match_idx < 0 || !match_pos) {
+    if (!has_marker || !diffuse || !output || match_idx < 0 || !match_pos) {
         orig_glShaderSource(shader, count, strings, lengths);
         return;
     }
@@ -3590,7 +3869,8 @@ static void hook_glShaderSource(uint32_t shader, int32_t count, const char* cons
 }
 
 static bool compute_track_bounds(void* minimap) {
-    if (!g_track_bounds.valid) {
+    // A placeholder AABB must not prevent late TrackPosMgr initialization.
+    if (!g_track_bounds.has_route) {
         char* mgr = *(char**)(g_base + OFF_GLOBAL_TRACKPOS_MGR);
         char* track = mgr ? *(char**)(mgr + 0x08) : nullptr;
         char* beg = track ? *(char**)(track + 0x00) : nullptr;
@@ -3620,7 +3900,8 @@ static bool compute_track_bounds(void* minimap) {
                         }
                     }
                     if (any && ((maxX - minX) >= 10.0f || (maxY - minY) >= 10.0f)) {
-                        g_track_bounds.valid = true;
+                        g_track_bounds.valid = g_track_bounds.has_route = true;
+                        g_track_bounds.logged = false;
                         g_track_bounds.minX  = minX;
                         g_track_bounds.maxX  = maxX;
                         g_track_bounds.minY  = minY;
@@ -3633,12 +3914,9 @@ static bool compute_track_bounds(void* minimap) {
         }
     }
 
-    // Union ALL RacePoint entities in World (covering every track variant drawn on the shared
-    // location `hud_map_*.tga`, e.g. Great Wall's eastern Chn_RaceTrack_02 loop out to X=+1223
-    // even while racing Chn_RaceTrack_01 whose TrackPosMgr stops at X=+1072!).
-    // Note: Do NOT read `hud_map->mdl + 0x24` — that is the untransformed local `hud_map.pig`
-    // AABB [-512..+512], which neither captures Great Wall's east loop nor matches world coords!
-    if (!g_track_bounds.has_all_rp && g_base) {
+    // Other circuits at this location can share the same square texture.
+    // Use world RacePoints only while the actual racing route is absent.
+    if (!g_track_bounds.has_route && !g_track_bounds.has_all_rp && g_base) {
         void* world = *(void**)(g_base + OFF_GLOBAL_WORLD_MGR);
         if (world) {
             auto fn_cnt = (uint32_t(*)(void*))(g_base + OFF_WORLD_GET_ENT_COUNT);
@@ -3647,6 +3925,8 @@ static bool compute_track_bounds(void* minimap) {
             if (cnt > 200000u) cnt = 200000u;
             const uintptr_t rp_vt = (uintptr_t)(g_base + OFF_VT_RACEPOINT);
             uint32_t rp_found = 0;
+            auto fallback = g_track_bounds;
+            g_track_bounds.valid=false;
             for (uint32_t i = 0; i < cnt; ++i) {
                 void* ent = fn_get(world, i);
                 if (!ent || *(uintptr_t*)ent != rp_vt) continue;
@@ -3668,89 +3948,94 @@ static bool compute_track_bounds(void* minimap) {
                 }
                 ++rp_found;
             }
-            if (rp_found >= 2u) {
+            if (rp_found < 2u || (g_track_bounds.maxX-g_track_bounds.minX < 10.f &&
+                                  g_track_bounds.maxY-g_track_bounds.minY < 10.f)) {
+                g_track_bounds=fallback;
+            } else {
                 g_track_bounds.has_all_rp = true;
                 g_track_bounds.logged = false;
             }
         }
     }
 
-    // Transform `hud_map` Deco's local mesh AABB (hud_map.pig: [-512..+512]^2) into true world
-    // coordinates using its runtime world pos (+0x48), quat (+0x54), and scale (+0x64).
-    // Because A8++ filters out inactive RaceTrack variants (e.g. Chn_RaceTrack_02 when racing
-    // Chn_RaceTrack_01) while `hud_map_*.tga` draws ALL variants of the location, unioning the
-    // dominant axis (and any axis spanning >65% of the quad) with the true world `hud_map` quad
-    // guarantees ZERO clipping of alternate-layout loops (e.g. Great Wall's easternmost loop)
-    // without wasting vertical/horizontal space on empty texture padding!
+    // Read `hud_map` Deco's true world-space AABB directly from its jet::Model (+0x24..+0x38)
+    // after running idempotent Model::Update (vt+0x30, 0x1bbd094 -> 0x1bbb750 -> 0x1bbcdc0).
+    // IMPORTANT: `mdl + 0x24` starts as the untransformed local AABB before the first render,
+    // and is updated IN PLACE to the world-space AABB once Minimap::Render calls `mdl->vt[0x30]()`.
+    // Previously, re-transforming `mdl + 0x24` by (pos, rot, scl) double-scaled the world AABB
+    // after an in-race Restart (or toggling Overview ON mid-race), shrinking the overview minimap!
     if (!g_track_bounds.has_hm_world && minimap) {
         void* hud_map = *(void**)((char*)minimap + 0x3c8);
         if (hud_map) {
-            const Vec3f  pos = *(const Vec3f*) ((const char*)hud_map + 0x48);
-            const Quat4f rot = *(const Quat4f*)((const char*)hud_map + 0x54);
-            const Vec3f  scl = *(const Vec3f*) ((const char*)hud_map + 0x64);
-            float qlen = sqrtf(rot.x * rot.x + rot.y * rot.y + rot.z * rot.z + rot.w * rot.w);
-            bool tf_ok = isfinite(pos.x) && isfinite(pos.y) && isfinite(pos.z) &&
-                         fabsf(pos.x) < 50000.f && fabsf(pos.y) < 50000.f &&
-                         isfinite(scl.x) && isfinite(scl.y) &&
-                         fabsf(scl.x) > 0.05f && fabsf(scl.x) < 50.f &&
-                         fabsf(scl.y) > 0.05f && fabsf(scl.y) < 50.f &&
-                         isfinite(qlen) && qlen > 0.1f;
-            if (tf_ok) {
-                float lx0 = -512.0f, lx1 = 512.0f, ly0 = -512.0f, ly1 = 512.0f;
-                void* mdl = *(void**)((char*)hud_map + 0xc0);
-                if (mdl) {
-                    const float* ab = (const float*)((char*)mdl + 0x24);
-                    if (isfinite(ab[0]) && isfinite(ab[3]) && isfinite(ab[1]) && isfinite(ab[4]) &&
-                        (ab[3] - ab[0]) > 20.0f && (ab[3] - ab[0]) < 20000.0f &&
-                        (ab[4] - ab[1]) > 20.0f && (ab[4] - ab[1]) < 20000.0f) {
-                        lx0 = ab[0]; lx1 = ab[3]; ly0 = ab[1]; ly1 = ab[4];
-                    }
+            const Vec3f pos = *(const Vec3f*)((const char*)hud_map + 0x48);
+            float wMinX = 0.0f, wMaxX = 0.0f, wMinY = 0.0f, wMaxY = 0.0f;
+            bool got_world = false;
+
+            void* mdl = *(void**)((char*)hud_map + 0xc0);
+            if (mdl && *(void***)mdl && *(void**)((char*)mdl + 0x70)) {
+                auto fn_mdl_upd = (void(*)(void*))(*(void***)mdl)[0x30 / 8];
+                if (fn_mdl_upd) fn_mdl_upd(mdl);
+                const float* ab = (const float*)((const char*)mdl + 0x24);
+                if (isfinite(ab[0]) && isfinite(ab[1]) && isfinite(ab[3]) && isfinite(ab[4]) &&
+                    fabsf(ab[0]) < 50000.f && fabsf(ab[3]) < 50000.f &&
+                    fabsf(ab[1]) < 50000.f && fabsf(ab[4]) < 50000.f &&
+                    (ab[3] - ab[0]) > 50.0f && (ab[3] - ab[0]) < 50000.0f &&
+                    (ab[4] - ab[1]) > 50.0f && (ab[4] - ab[1]) < 50000.0f) {
+                    wMinX = ab[0]; wMaxX = ab[3];
+                    wMinY = ab[1]; wMaxY = ab[4];
+                    got_world = true;
                 }
-                float invq = 1.0f / qlen;
-                float qx = rot.x * invq, qy = rot.y * invq, qz = rot.z * invq, qw = rot.w * invq;
-                float wMinX = 1e30f, wMaxX = -1e30f, wMinY = 1e30f, wMaxY = -1e30f;
-                const float lxs[2] = { lx0, lx1 };
-                const float lys[2] = { ly0, ly1 };
-                for (int ix = 0; ix < 2; ++ix) {
-                    for (int iy = 0; iy < 2; ++iy) {
-                        float sx = lxs[ix] * scl.x;
-                        float sy = lys[iy] * scl.y;
-                        float tx = 2.0f * (-qz * sy);
-                        float ty = 2.0f * ( qz * sx);
-                        float tz = 2.0f * (qx * sy - qy * sx);
-                        float wx = pos.x + sx + qw * tx + (qy * tz - qz * ty);
-                        float wy = pos.y + sy + qw * ty + (qz * tx - qx * tz);
-                        if (wx < wMinX) wMinX = wx;
-                        if (wx > wMaxX) wMaxX = wx;
-                        if (wy < wMinY) wMinY = wy;
-                        if (wy > wMaxY) wMaxY = wy;
-                    }
-                }
-                if ((wMaxX - wMinX) > 50.0f && (wMaxY - wMinY) > 50.0f) {
-                    g_track_bounds.hmMinX = wMinX; g_track_bounds.hmMaxX = wMaxX;
-                    g_track_bounds.hmMinY = wMinY; g_track_bounds.hmMaxY = wMaxY;
-                    if (!g_track_bounds.valid) {
-                        g_track_bounds.minX = wMinX; g_track_bounds.maxX = wMaxX;
-                        g_track_bounds.minY = wMinY; g_track_bounds.maxY = wMaxY;
-                        g_track_bounds.minZ = pos.z; g_track_bounds.maxZ = pos.z;
-                        g_track_bounds.valid = true;
-                    } else {
-                        float tSpanX  = g_track_bounds.maxX - g_track_bounds.minX;
-                        float tSpanY  = g_track_bounds.maxY - g_track_bounds.minY;
-                        float hmSpanX = wMaxX - wMinX;
-                        float hmSpanY = wMaxY - wMinY;
-                        if (tSpanX >= tSpanY || tSpanX > 0.65f * hmSpanX) {
-                            if (wMinX < g_track_bounds.minX) g_track_bounds.minX = wMinX;
-                            if (wMaxX > g_track_bounds.maxX) g_track_bounds.maxX = wMaxX;
-                        }
-                        if (tSpanY >= tSpanX || tSpanY > 0.65f * hmSpanY) {
-                            if (wMinY < g_track_bounds.minY) g_track_bounds.minY = wMinY;
-                            if (wMaxY > g_track_bounds.maxY) g_track_bounds.maxY = wMaxY;
+            }
+
+            if (!got_world) {
+                // Fallback if Model/Node is unavailable: transform canonical local [-512..+512]^2
+                const Quat4f rot = *(const Quat4f*)((const char*)hud_map + 0x54);
+                const Vec3f  scl = *(const Vec3f*) ((const char*)hud_map + 0x64);
+                float qlen = sqrtf(rot.x * rot.x + rot.y * rot.y + rot.z * rot.z + rot.w * rot.w);
+                bool tf_ok = isfinite(pos.x) && isfinite(pos.y) && isfinite(pos.z) &&
+                             fabsf(pos.x) < 50000.f && fabsf(pos.y) < 50000.f &&
+                             isfinite(scl.x) && isfinite(scl.y) &&
+                             fabsf(scl.x) > 0.05f && fabsf(scl.x) < 50.f &&
+                             fabsf(scl.y) > 0.05f && fabsf(scl.y) < 50.f &&
+                             isfinite(qlen) && qlen > 0.1f;
+                if (tf_ok) {
+                    float invq = 1.0f / qlen;
+                    float qx = rot.x * invq, qy = rot.y * invq, qz = rot.z * invq, qw = rot.w * invq;
+                    wMinX = 1e30f; wMaxX = -1e30f; wMinY = 1e30f; wMaxY = -1e30f;
+                    const float lcs[2] = { -512.0f, 512.0f };
+                    for (int ix = 0; ix < 2; ++ix) {
+                        for (int iy = 0; iy < 2; ++iy) {
+                            float sx = lcs[ix] * scl.x;
+                            float sy = lcs[iy] * scl.y;
+                            float tx = 2.0f * (-qz * sy);
+                            float ty = 2.0f * ( qz * sx);
+                            float tz = 2.0f * (qx * sy - qy * sx);
+                            float wx = pos.x + sx + qw * tx + (qy * tz - qz * ty);
+                            float wy = pos.y + sy + qw * ty + (qz * tx - qx * tz);
+                            if (wx < wMinX) wMinX = wx;
+                            if (wx > wMaxX) wMaxX = wx;
+                            if (wy < wMinY) wMinY = wy;
+                            if (wy > wMaxY) wMaxY = wy;
                         }
                     }
-                    g_track_bounds.has_hm_world = true;
-                    g_track_bounds.logged = false;
+                    got_world = (wMaxX - wMinX) > 50.0f && (wMaxY - wMinY) > 50.0f;
                 }
+            }
+
+            if (got_world) {
+                g_track_bounds.hmMinX = wMinX; g_track_bounds.hmMaxX = wMaxX;
+                g_track_bounds.hmMinY = wMinY; g_track_bounds.hmMaxY = wMaxY;
+                if (!g_track_bounds.valid) {
+                    g_track_bounds.minX = wMinX; g_track_bounds.maxX = wMaxX;
+                    g_track_bounds.minY = wMinY; g_track_bounds.maxY = wMaxY;
+                    g_track_bounds.minZ = isfinite(pos.z) ? pos.z : 0.0f;
+                    g_track_bounds.maxZ = g_track_bounds.minZ;
+                    g_track_bounds.valid = true;
+                }
+                // The mesh includes transparent texture gutters on either
+                // axis. Never merge them into the route or its center.
+                g_track_bounds.has_hm_world = true;
+                g_track_bounds.logged = false;
             }
         }
     }
@@ -3828,20 +4113,19 @@ static void suppress_stray_hud_map_entities() {
     }
 }
 
-static inline float compute_minimap_icon_scale(bool is_player, const EngineConfig& ec) {
+static inline float compute_minimap_icon_scale(bool is_player, const EngineConfig& ec, float z=g_minimap_zoom) {
     float dot_cfg = (float)ec.minimap_dot_scale * 0.01f;
     if (dot_cfg < 0.20f) dot_cfg = 0.20f;
     if (dot_cfg > 1.00f) dot_cfg = 1.00f;
     float player_base = fmaxf(0.75f, fminf(1.0f, dot_cfg * 1.45f));
 
-    if (!ec.minimap_overview || g_minimap_zoom <= 1.05f) {
+    if (!ec.minimap_overview || z <= 1.05f) {
         return is_player ? player_base : dot_cfg;
     }
     // In Overview mode, Minimap::Render draws icons in world meters (45m base radius), so
     // zooming orthoHalfHeight by `zoom = halfH / 300.0` shrinks icons by 1/zoom on screen.
     // Apply a smooth proportional screen-space scale so icons shrink cleanly without becoming
     // 1-pixel specks on massive circuits or overlapping blobs on compact circuits.
-    float z = g_minimap_zoom;
     float ov_factor = 1.0f / powf(z, 0.60f);
     if (ov_factor < 0.30f) ov_factor = 0.30f;
     if (ov_factor > 0.80f) ov_factor = 0.80f;
@@ -3872,7 +4156,7 @@ static void apply_minimap_viewport_size(void* minimap, int32_t size_pct) {
             g_minimap_vp.valid    = true;
         }
     }
-    if (!g_minimap_vp.valid || g_minimap_vp.last_pct == size_pct) return;
+    if (!g_minimap_vp.valid) return;
 
     float base_w = (float)(g_minimap_vp.right - g_minimap_vp.left);
     float base_h = (float)(g_minimap_vp.bottom - g_minimap_vp.top);
@@ -3888,6 +4172,10 @@ static void apply_minimap_viewport_size(void* minimap, int32_t size_pct) {
         g_minimap_vp.left + (int32_t)lroundf(base_w * eff),
         g_minimap_vp.top  + (int32_t)lroundf(base_h * eff)
     };
+    if (g_minimap_vp.last_pct == size_pct &&
+        vp[0] == rect[0] && vp[1] == rect[1] && vp[2] == rect[2] && vp[3] == rect[3]) {
+        return;
+    }
     ((void(*)(void*, const int32_t*))(g_base + OFF_CAM_SET_VIEWPORT))(minimap, rect);
     g_minimap_vp.last_pct = size_pct;
     ENG_DIAG("MinimapSize: pct=%d%% (eff=%.2fx) rect=[%d,%d,%d,%d] (base=[%d,%d,%d,%d])",
@@ -3898,8 +4186,7 @@ static void apply_minimap_viewport_size(void* minimap, int32_t size_pct) {
 // Minimap::UpdateCamera (0x00A3D5B4 called at 0x00A68028):
 //  - Live-updates on-screen minimap viewport size (`minimap_size_pct`) in BOTH modes.
 //  - When `minimap_overview == 1`, replaces the rotating follow-player camera with a fixed
-//    North-Up orthographic camera framing the entire track + sets z_ndc ~ 0.70 so our
-//    shader patch disables edge alpha fade in Overview mode while keeping it in Normal mode.
+//    North-Up orthographic camera framing the entire track.
 using FnMinimapUpdateCam = void(*)(void* minimap);
 static FnMinimapUpdateCam orig_MinimapUpdateCam = nullptr;
 
@@ -3929,8 +4216,18 @@ static void hook_MinimapUpdateCam(void* minimap) {
         return;
     }
 
-    float aspect = ((float(*)(void*))(g_base + OFF_CAM_GET_ASPECT))(minimap);
-    if (!isfinite(aspect) || aspect < 0.4f || aspect > 3.0f) aspect = 1.0f;
+    // Camera::GetAspectRatio (1baf8f4..918) uses inclusive pixel bounds.
+    const auto* rect=(const int32_t*)minimap;
+    int width=rect[2]-rect[0]+1, height=rect[3]-rect[1]+1;
+    float projection=((float(*)(void*))(g_base+OFF_CAM_GET_ASPECT))(minimap);
+    float aspect=width>1 && height>1 ? float(width)/height : projection;
+    if (!(aspect>0.f) || !isfinite(aspect)) aspect=1.f;
+    // An explicit projection aspect at +64 can be narrower than the rect.
+    if (projection>0.f && isfinite(projection)) aspect=fminf(aspect,projection);
+    if (width!=g_track_bounds.width || height!=g_track_bounds.height) {
+        g_track_bounds.width=width; g_track_bounds.height=height;
+        g_track_bounds.logged=false;
+    }
 
     const float spanX = fmaxf(g_track_bounds.maxX - g_track_bounds.minX, 50.0f);
     const float spanY = fmaxf(g_track_bounds.maxY - g_track_bounds.minY, 50.0f);
@@ -3940,10 +4237,16 @@ static void hook_MinimapUpdateCam(void* minimap) {
     // near=-10000, far=+10000, cam.z = max(midZ, 0) + 7000 => z_ndc > +0.55 for both track & z=0 icons
     const float cz    = fmaxf(midZ, 0.0f) + 7000.0f;
 
-    float padHalfX  = fmaxf(spanX * 0.5f * 1.08f, spanX * 0.5f + 50.0f);
-    float padHalfY  = fmaxf(spanY * 0.5f * 1.12f, spanY * 0.5f + 50.0f);
-    float needHalfH = fmaxf(padHalfY, padHalfX / aspect);
-    if (needHalfH < 300.0f) needHalfH = 300.0f;
+    // Fixed north-up projection. Use the same inset in screen pixels on
+    // both axes, including the player's actual icon radius at this zoom.
+    const float halfX=spanX*.5f, halfY=spanY*.5f;
+    const float fit=fmaxf(halfY,halfX/aspect);
+    float needHalfH=fit;
+    for (int i=0;i<5;i++) {
+        float icon=45.f*compute_minimap_icon_scale(true,ec,needHalfH/300.f);
+        float pad=fmaxf(0.10f*needHalfH*fminf(aspect,1.f),icon+0.02f*needHalfH);
+        needHalfH=fmaxf(halfY+pad,(halfX+pad)/aspect);
+    }
 
     Vec3f lookDown{ 0.0f, 0.0f, -1.0f };
     Vec3f northUp { 0.0f, 1.0f,  0.0f };
@@ -3969,13 +4272,14 @@ static void hook_MinimapUpdateCam(void* minimap) {
 
     if (!g_track_bounds.logged) {
         g_track_bounds.logged = true;
-        ENG_DIAG("MinimapOverview bounds=[%.0f..%.0f, %.0f..%.0f, z=%.0f..%.0f] hm=[%.0f..%.0f, %.0f..%.0f] aspect=%.2f halfH=%.1f zoom=%.2fx",
+        ENG_DIAG("MinimapOverview bounds=[%.0f..%.0f, %.0f..%.0f, z=%.0f..%.0f] hm=[%.0f..%.0f, %.0f..%.0f] source=%s rect=%dx%d aspect=%.3f center=%.1f/%.1f halfW=%.1f halfH=%.1f zoom=%.2fx",
                  g_track_bounds.minX, g_track_bounds.maxX,
                  g_track_bounds.minY, g_track_bounds.maxY,
                  g_track_bounds.minZ, g_track_bounds.maxZ,
                  g_track_bounds.hmMinX, g_track_bounds.hmMaxX,
                  g_track_bounds.hmMinY, g_track_bounds.hmMaxY,
-                 aspect, needHalfH, g_minimap_zoom);
+                 g_track_bounds.has_route?"track":g_track_bounds.has_all_rp?"points":"hud",
+                 width,height,aspect,cx,cy,needHalfH*aspect,needHalfH,g_minimap_zoom);
     }
 }
 
@@ -3990,7 +4294,8 @@ static FnMinimapCollectDots orig_MinimapCollectDots = nullptr;
 
 static void hook_MinimapCollectDots(void* gmr, void* outVec) {
     if (!gmr || !outVec || !orig_MinimapCollectDots) return;
-    const EngineConfig ec = ecfg_snapshot();
+    const EngineConfig& ec = g_frame_ecfg;
+    if (ec.hide_game_hud && is_large_race() && g_race_started && !g_in_restart) return;
 
     // Scale any pre-existing non-racer icons (roadblock barriers / drift gates / checkpoints) in Overview mode
     auto* vbeg = *(MinimapDot**)((char*)outVec + 0x00);
@@ -4029,7 +4334,7 @@ static void hook_MinimapCollectDots(void* gmr, void* outVec) {
     }
     void** rvt = *(void***)results;
     uint32_t total = ((uint32_t(*)(void*))rvt[0x20 / 8])(results);
-    if (total == 0u || total > 8192u) {
+    if (total == 0u || total > 32768u) {
         orig_MinimapCollectDots(gmr, outVec);
         return;
     }
@@ -4042,7 +4347,7 @@ static void hook_MinimapCollectDots(void* gmr, void* outVec) {
         return;
     }
 
-    static constexpr uint32_t MAX_AI_BUF   = 2048u;
+    static constexpr uint32_t MAX_AI_BUF   = (uint32_t)MAX_TRACKED_AI;
     static constexpr uint32_t MAX_SPEC_BUF = 256u;
     static MinimapDot s_ai_buf[MAX_AI_BUF];
     static MinimapDot s_spec_buf[MAX_SPEC_BUF];
@@ -4059,8 +4364,26 @@ static void hook_MinimapCollectDots(void* gmr, void* outVec) {
     uint32_t spec_cnt = 0;
     bool has_player_dot = false;
 
+    // Re-select ordinary AI at 10 Hz. Walk only the compact live rows
+    // between selections: the player and team 3 can change slot each tick.
+    auto* rows=FastUpdate::on()?FastUpdate::normal_rows(gm,results,total):nullptr;
+    auto& set=FastUpdate::dots;
+    uint64_t now=rows?mono_us():0;
+    bool reuse=rows && set.owner==results && set.player==player && set.focus==g_focused_racer &&
+        set.count==total && set.limit==max_dots && set.overview==bool(ec.minimap_overview) &&
+        set.epoch==g_roster_epoch && now-set.time<100000;
+    if(!reuse) {
+        set.owner=rows?results:nullptr;
+        if(rows) {
+            set.player=player; set.focus=g_focused_racer; set.time=now;
+            set.count=total; set.limit=max_dots; set.epoch=g_roster_epoch;
+            set.overview=ec.minimap_overview;
+            memset(set.bits,0,sizeof(set.bits));
+            memset(set.selected,0,sizeof(set.selected));
+        }
+    }
     for (uint32_t i = 0; i < total; ++i) {
-        char* res = ((char*(*)(void*, uint32_t))rvt[0x28 / 8])(results, i);
+        char* res = rows ? rows+24*i : ((char*(*)(void*, uint32_t))rvt[0x28 / 8])(results, i);
         if (!res || *(uint32_t*)(res + 0x0c) != 0u) continue;
         void* racer = *(void**)res;
         if (!racer) continue;
@@ -4068,12 +4391,15 @@ static void hook_MinimapCollectDots(void* gmr, void* outVec) {
         bool is_player = (racer == player);
         uint32_t team  = *(uint32_t*)(res + 0x08);
         bool is_special = (!is_player && team == 3u);
+        bool ordinary=!is_player && !is_special && racer!=g_focused_racer;
+        if(reuse && ordinary && !set.may_contain(racer)) continue;
         int idx = is_player ? -1 : managed_idx(racer);
+        if(reuse && ordinary && (idx<0 || !set.selected[idx])) continue;
 
         if (!is_player && !is_special) {
             if (ai_cnt >= max_dots) continue;
             if (idx >= 0 && g_ai[idx].tier == SimTier::Parked) continue;
-            if (max_dots < total) {
+            if ((!reuse || !ordinary) && max_dots < total) {
                 uint32_t ord = (idx >= 0 && g_ai[idx].ordinal > 0u) ? (uint32_t)(g_ai[idx].ordinal - 1u) : i;
                 bool keep_uniform = ((((uint64_t)(ord + 1u) * (uint64_t)max_dots) / (uint64_t)total) !=
                                      (((uint64_t)ord * (uint64_t)max_dots) / (uint64_t)total));
@@ -4117,6 +4443,10 @@ static void hook_MinimapCollectDots(void* gmr, void* outVec) {
         } else if (is_special) {
             s_spec_buf[spec_cnt++] = dot;
         } else {
+            if(rows && !reuse && ordinary) {
+                if(idx>=0) set.add(racer,idx);
+                else set.owner=nullptr;
+            }
             s_ai_buf[ai_cnt++] = dot;
         }
     }
@@ -4140,6 +4470,7 @@ static void hook_MinimapCollectDots(void* gmr, void* outVec) {
 // the redundant DynamicCast since hook_DrawFlying sets item+0x2c for the active marker cohort).
 static FnGmrVoid orig_UpdateFlyingHudItems = nullptr;
 static void hook_UpdateFlyingHudItems(void* gmr) {
+    if (a8hud::skip_flying(gmr)) return;
     if (!gmr || !is_large_race() || g_in_restart) {
         if (orig_UpdateFlyingHudItems) orig_UpdateFlyingHudItems(gmr);
         return;
@@ -4149,7 +4480,7 @@ static void hook_UpdateFlyingHudItems(void* gmr) {
     void* focused = get_focused_racer();
     if (beg && end > beg && ((uintptr_t)(end - beg) % 0x38u) == 0u) {
         size_t n = (size_t)(end - beg) / 0x38u;
-        if (n <= 4096u) {
+        if (n <= (size_t)MAX_TRACKED_AI + 64u) {
             for (size_t i = 0; i < n; ++i) {
                 char* rec = beg + i * 0x38u;
                 void* racer = *(void**)rec;
@@ -4200,12 +4531,124 @@ static void hook_UpdateFlyingHudItems(void* gmr) {
 
 // TrackPosMgr::Update (0x014A417C called at 0x009EAF90) & UpdateRacerSegment (0x014A43D0):
 // Skip spline projection for Parked AI and throttled Rail AI on ticks where they didn't step.
+static bool trackFast;
 using FnTrackPosUpdate = void(*)(void* mgr, float dt_ms);
 static FnTrackPosUpdate orig_TrackPosUpdate = nullptr;
 static void hook_TrackPosUpdate(void* mgr, float dt_ms) {
     uint64_t t0 = is_large_race() ? mono_us() : 0;
+    bool prev=trackFast;
+    trackFast=FastUpdate::on();
     orig_TrackPosUpdate(mgr, dt_ms);
+    trackFast=prev;
     if (t0) g_prof_tpos_us += mono_us() - t0;
+}
+
+using FnTrackPosWrongWay = void(*)(void* mgr, void* entry, float dt_ms);
+static FnTrackPosWrongWay orig_TrackPosWrongWay = nullptr;
+static void hook_TrackPosWrongWay(void* mgr, void* entry, float dt_ms) {
+    if (is_large_race() && entry) {
+        int idx = managed_idx(*(void**)entry);
+        if (idx >= 0) {
+            const auto& a = g_ai[idx];
+            if (a.tier == SimTier::Parked || a.tier == SimTier::Finished) return;
+            if (a.want_rail && !racer_is_physical(a.racer)) return;
+        }
+    }
+    orig_TrackPosWrongWay(mgr, entry, dt_ms);
+}
+
+using FnTrackPosSort = void(*)(void* begin, void* end, void* cmp);
+static FnTrackPosSort orig_TrackPosSort = nullptr;
+static void hook_TrackPosSort(void* begin, void* end, void* cmp) {
+    if (is_large_race() && !g_in_restart && g_race_started) {
+        if (g_ai_count > 2048 && (g_sim_tick & 3u) != 0u) return;
+        if (g_ai_count > 1024 && (g_sim_tick & 1u) != 0u) return;
+    }
+    orig_TrackPosSort(begin, end, cmp);
+}
+
+// 14a4234..40: leave the native racer/vtable loads in place. AAPCS64
+// permits x1/x2 at this BLR; x20 is the current 0x38-byte entry.
+// Native lap time has already advanced. Bit 0 branches to 14a4268,
+// the same continuation as two no-op WW/segment hooks.
+struct TrackOrder {
+    struct Row { void *racer,*progress; int idx; };
+    Row rows[MAX_TRACKED_AI+16];
+    uintptr_t first,last;
+    unsigned epoch;
+    bool same(uintptr_t begin,uintptr_t end,unsigned n) const {
+        if(epoch!=g_roster_epoch || first!=begin || last!=end) return false;
+        for(unsigned i=0;i<n;i++) {
+            auto* p=(void*)(begin+i*0x38);
+            if(a8audit::at<void*>(p,0)!=rows[i].racer || a8audit::at<void*>(p,8)!=rows[i].progress)
+                return false;
+        }
+        return true;
+    }
+    bool ranks_current(unsigned n,unsigned seed) const {
+        for(unsigned i=0;i<n;i++) {
+            auto* p=(char*)rows[i].progress;
+            if(!p || a8audit::at<unsigned>(p,0x2c)!=(seed ^ i ^ unsigned(uintptr_t(p+0x2c))))
+                return false;
+        }
+        return true;
+    }
+};
+static TrackOrder trackOrder;
+extern "C" __attribute__((used,visibility("hidden")))
+unsigned a8_tp_check(void* r,uintptr_t entry,unsigned (*fn)(void*)) {
+    if(!trackFast || uintptr_t(fn)!=g_base+0x14df3a4 || protected_racer(r) || g_in_restart)
+        return fn(r);
+    if(a8audit::at<uint8_t>(r,0x293)&1) return 1;
+    auto& t=trackOrder;
+    int idx=-1;
+    if(t.epoch==g_roster_epoch && entry>=t.first && entry<t.last && (entry-t.first)%0x38==0) {
+        auto& slot=t.rows[(entry-t.first)/0x38];
+        if(slot.racer==r) {
+            if(slot.idx<0) slot.idx=find_by_racer(r);
+            idx=slot.idx;
+        }
+    } else idx=find_by_racer(r);
+    if(idx<0 || idx>=g_ai_count || g_ai[idx].racer!=r) return 0;
+    const auto& a=g_ai[idx];
+    return a.tier==SimTier::Parked || a.tier==SimTier::Finished ||
+           (a.want_rail && a.pending_ms && !racer_is_physical(r));
+}
+__attribute__((naked)) static void tp_check_relay() {
+    asm volatile("mov x1, x20\n" "mov x2, x8\n" "b a8_tp_check\n");
+}
+
+static uintptr_t track_sort_resume(void* b,void* e,void* cmp,void* mgr) {
+    constexpr unsigned writeback=0x14a428c,done=0x14a41ac;
+    auto& t=trackOrder;
+    uintptr_t begin=uintptr_t(b),end=uintptr_t(e);
+    if(!trackFast || !mgr || !begin || (begin&7) || end<=begin ||
+       (end-begin)%0x38 || (end-begin)/0x38>MAX_TRACKED_AI+16 ||
+       a8audit::at<void*>(mgr,0x20)!=b || a8audit::at<void*>(mgr,0x28)!=e) {
+        t.first=0;
+        hook_TrackPosSort(b,e,cmp);
+        return g_base+writeback;
+    }
+    unsigned n=(end-begin)/0x38;
+    if(((g_ai_count>2048 && (g_sim_tick&3)) || (g_ai_count>1024 && (g_sim_tick&1))) &&
+       t.same(begin,end,n)) {
+        // A callback may have also written a rank. Only elide byte-for-byte
+        // redundant stores, including the first row's zero-based rank.
+        return g_base+(t.ranks_current(n,a8audit::at<unsigned>((void*)g_base,0x28e310c)) ? done : writeback);
+    }
+    // Changed membership/order requires a real sort even on a throttle tick.
+    orig_TrackPosSort(b,e,cmp);
+    t.first=begin; t.last=end; t.epoch=g_roster_epoch;
+    for(unsigned i=0;i<n;i++) {
+        auto* p=(char*)b+i*0x38;
+        auto& row=t.rows[i];
+        void* racer=a8audit::at<void*>(p,0);
+        if(row.racer!=racer || row.idx<0 || row.idx>=g_ai_count ||
+           g_ai[row.idx].racer!=racer) row.idx=-1;
+        row.racer=racer;
+        row.progress=a8audit::at<void*>(p,8);
+    }
+    return g_base+writeback;
 }
 
 using FnTrackPosUpdateSeg = void(*)(void* mgr, void* entry, uint32_t dt_ms);
@@ -4215,11 +4658,54 @@ static void hook_TrackPosUpdateSeg(void* mgr, void* entry, uint32_t dt_ms) {
         int idx = managed_idx(*(void**)entry);
         if (idx >= 0) {
             const auto& a = g_ai[idx];
-            if (a.tier == SimTier::Parked) return;
+            if (a.tier == SimTier::Parked || a.tier == SimTier::Finished) return;
             if (a.want_rail && a.pending_ms > 0u && !racer_is_physical(a.racer)) return;
         }
     }
     orig_TrackPosUpdateSeg(mgr, entry, dt_ms);
+}
+
+static uintptr_t gm_loop_head_decide(void* gameMode, void* info, uint32_t dt, void** row) {
+    g_current_row = row; // valid only during the measured GameMode update
+    const uintptr_t run_pc  = g_base + OFF_GM_LOOP_AI_HEAD + 4u;
+    const uintptr_t skip_pc = g_base + OFF_GM_LOOP_AI_NEXT;
+    if (!is_large_race() || g_in_restart || !gameMode || !info) return run_pc;
+    void* racer = *(void**)info;
+    int idx = managed_idx(racer);
+    if (idx < 0) return run_pc;
+    auto& a = g_ai[idx];
+    if (a.non_rail) return run_pc;
+    if (a.tier == SimTier::Parked || a.tier == SimTier::Finished) return skip_pc;
+    const bool phys = racer_is_physical(racer);
+    if (a.eliminated) return phys ? run_pc : skip_pc;
+    if (g_cur_race_mode == 1 && !racer_is_visible_entity(racer)) {
+        return phys ? run_pc : skip_pc;
+    }
+    if (!phys && a.want_rail && *(void**)((char*)info + 0x20) == nullptr) {
+        void* ctrl = *(void**)((char*)info + 0x08);
+        if (ctrl && a.ctrl == ctrl && (*(float*)((char*)ctrl + 0x218) > 0.0f)) {
+            const EngineConfig& ec = g_frame_ecfg;
+            uint32_t div = 1u;
+            if (ec.hidden_rail_div > 1 && a.tier == SimTier::HiddenRail && !a.selected_for_render) {
+                float wake_d = (float)ec.phys_wake_dist_m;
+                if (!(a.in_frustum && a.dist2 <= wake_d * wake_d)) {
+                    div = effective_hidden_rail_div(a, ec, true);
+                }
+            } else if (a.selected_for_render) {
+                div = visible_rail_div(a, ec);
+            }
+            if (div > 1u && ((g_sim_tick + a.ordinal) % div) != 0u) {
+                bool need_2e8 = (*(void**)((char*)info + 0x18) != nullptr) && (((g_sim_tick + a.ordinal) & 7u) == 0u);
+                bool need_308 = (a.selected_for_render != 0) && (((g_sim_tick + a.ordinal) & 15u) == 0u);
+                if (!need_2e8 && !need_308) {
+                    a.pending_ms       += dt;
+                    a.stats_pending_ms += dt;
+                    return skip_pc;
+                }
+            }
+        }
+    }
+    return run_pc;
 }
 
 // GameModeBase::+0x2F0 (0x00A44ED8): dynamic_casts info->ctrl to PlayerInputController (only succeeds for player!)
@@ -4338,9 +4824,11 @@ static bool entity_is_live(const void* ent) {
     return false;
 }
 
+static Vec3f g_inst_eye;
+static bool g_inst_eye_valid;
 static void select_visible_cohort_for_frame(void* level) {
+    g_inst_eye_valid=false;
     if (!is_large_race() || g_ai_count <= 0) return;
-    g_frame_ecfg = ecfg_snapshot();
     rebuild_live_entities(level);
 
     void* focused = get_focused_racer();
@@ -4388,10 +4876,10 @@ static void select_visible_cohort_for_frame(void* level) {
     }
     auto fn_cull_sphere = (int(*)(const void*, const Vec3f*, float))(g_base + OFF_FRUSTUM_CULL_SPHERE);
 
-    const EngineConfig ec = ecfg_snapshot();
+    const EngineConfig& ec = g_frame_ecfg;
     int max_vis = ec.adaptive_vis_enabled ? (int)g_adaptive_max_vis : ec.max_vis_cars;
     if (max_vis < 16) max_vis = 16;
-    if (max_vis > 2048) max_vis = 2048;
+    if (max_vis > MAX_TRACKED_AI) max_vis = MAX_TRACKED_AI;
     const float far_m      = (float)ec.far_horizon_m;
     const float HORIZON_R2 = far_m * far_m;
     const float rail_max_m = (ec.rail_max_vis_m > 0) ? (float)ec.rail_max_vis_m : far_m;
@@ -4400,7 +4888,7 @@ static void select_visible_cohort_for_frame(void* level) {
     static constexpr int   NUM_SECS   = 4;
     struct Candidate { uint32_t priority; int idx; };
     static Candidate close_cands[MAX_TRACKED_AI];
-    static Candidate buckets[NUM_BANDS][NUM_SECS][MAX_TRACKED_AI];
+    static Candidate bucket_pool[MAX_TRACKED_AI];
     struct SelResult {
         uint32_t priority;
         uint8_t  kind; // 0=skip, 1=close, 2=bucket
@@ -4415,13 +4903,35 @@ static void select_visible_cohort_for_frame(void* level) {
     int sec_cand[NUM_SECS]{}, sec_sel[NUM_SECS]{};
     int selected = 0, far_sel = 0;
 
+    // GameLevel::Render 9ed3f8/9ed430 binds level+b0 before the entity
+    // queue. EndRace fixed shots can be far from the focused racer.
+    // Keep the simulation, fade and LOD reference independent of the slider.
+    if(a8car::collecting && a8car::racerEnabled) {
+        const char* mainCam=*(const char**)((char*)level+0xb0);
+        const Vec3f* eye=mainCam?(const Vec3f*)(mainCam+0x20):nullptr;
+        if(!eye && has_cam_basis) eye=&cam_pos;
+        if(valid_pos(eye)) { g_inst_eye=*eye; g_inst_eye_valid=true; }
+    }
     const Vec3f dref = fc_on ? cam_pos : *fpos;
     const float fade_r2 = (float)ec.rail_fade_dist_m * (float)ec.rail_fade_dist_m;
+    // A guaranteed fit avoids even the sector projection. If some slots
+    // are parked, also check the actual live set before filling any bucket.
+    const bool fits_all = fc_on && max_vis >= g_ai_count;
+    const bool cull_far = fc_on && has_cam_basis && cam == a8fc::g_fc_main_cam &&
+        a8fc::g_fc_in_render && !*((uint8_t*)cam+0x3c) && !*((uint8_t*)cam+0x17c) &&
+        !(((uint32_t(*)(void*))(g_base+OFF_CAM_IS_DIRTY))(cam)&1u);
+    // CullSphere lazily builds its planes at +4c. Do this on GT, never
+    // in two workers concurrently.
+    if (frustum && *((const uint8_t*)frustum+0x4c)) fn_cull_sphere(frustum, &cam_pos, 1.f);
+    g_last_fc_out = 0;
+    g_last_fc_direct = false;
     auto eval_range = [&](int, int beg, int end) {
         for (int i = beg; i < end; ++i) {
             g_sel_res[i].kind = 0;
             auto& a = g_ai[i];
             a.rendered = false;
+            const bool reenter = !a.visible_this_pass;
+            a.visible_this_pass = true;
             if (!a.racer || a.racer == focused || a.racer == g_player_racer) continue;
             a.ever_visible = a.selected_for_render;
             if (!a.ever_visible) a.tween_valid = 0;
@@ -4447,11 +4957,12 @@ static void select_visible_cohort_for_frame(void* level) {
             float dz = p->z - dref.z;
             float d2 = dx * dx + dy * dy + dz * dz;
             a.dist2 = d2;
+            if(g_inst_eye_valid) a.inst_dist2=distance2(*p,g_inst_eye);
 
             bool in_f = (!frustum || fn_cull_sphere(frustum, p, 4.5f) != 1);
             a.in_frustum = in_f ? 1 : 0;
             bool phys = racer_is_physical(a.racer);
-
+            if (reenter && (!fc_on || d2 < 120.f*120.f)) a.refresh_transform = true;
             if (fc_on) {
                 a.fade_alpha  = 1.0f;
                 a.fade_nocoll = 0;
@@ -4513,7 +5024,24 @@ static void select_visible_cohort_for_frame(void* level) {
                     continue;
                 }
             }
-
+            // Use a generous sphere covering both interpolated endpoints.
+            // A missing/currently changing camera must always fail open.
+            if (fc_on && cull_far && !in_f && d2 > 240.f*240.f && !phys && !a.non_rail &&
+                d2 > (float)ec.lod2_dist_m * (float)ec.lod2_dist_m) {
+                float radius = 24.f;
+                if (a.tween_valid >= 1) {
+                    float r2 = distance2(*p, a.tween_curr_pos);
+                    if (a.tween_valid >= 2) r2 = fmaxf(r2, distance2(*p, a.tween_prev_pos));
+                    radius += sqrtf(r2);
+                }
+                if (isfinite(radius) && fn_cull_sphere(frustum, p, radius) == 1)
+                    a.visible_this_pass = false;
+            }
+            if (reenter && a.visible_this_pass) a.refresh_transform = true;
+            if (fits_all) {
+                g_sel_res[i] = {0, 2, (uint8_t)(d2 >= 240.f*240.f ? 2 : 1), 0, 0};
+                continue;
+            }
             int b = d2 < 80.f * 80.f ? 0 : d2 < 240.f * 240.f ? 1 :
                     d2 < 600.f * 600.f ? 2 : d2 < 1500.f * 1500.f ? 3 : 4;
             int sec = 1;
@@ -4543,88 +5071,122 @@ static void select_visible_cohort_for_frame(void* level) {
     } else {
         eval_range(0, 0, g_ai_count);
     }
-    for (int i = 0; i < g_ai_count; ++i) {
-        const auto& r = g_sel_res[i];
-        if (r.kind == 1) {
-            close_cands[close_cnt++] = {r.priority, i};
-        } else if (r.kind == 2) {
-            ++sec_cand[r.sec];
-            buckets[r.band][r.sec][counts[r.band][r.sec]++] = {r.priority, i};
+    int live_candidates = 0;
+    if (fc_on) {
+        for (int i=0; i<g_ai_count; ++i) live_candidates += !!g_sel_res[i].kind;
+    }
+    if (fc_on && max_vis >= live_candidates) {
+        g_last_fc_direct = true;
+        for (int i=0; i<g_ai_count; ++i) {
+            const auto& r = g_sel_res[i];
+            if (!r.kind) continue;
+            auto& a = g_ai[i];
+            a.refresh_transform |= !a.ever_visible;
+            a.selected_for_render = 1;
+            ++selected;
+            if (r.band >= 2) ++far_sel;
         }
-    }
-
-    auto cmp_cand = [](const void* l, const void* r) {
-        auto& x = *(const Candidate*)l;
-        auto& y = *(const Candidate*)r;
-        return x.priority == y.priority ? x.idx - y.idx : (x.priority < y.priority ? -1 : 1);
-    };
-
-    // 1) Always guarantee solid Bullet cars right around the player (<45m, capped at 112)
-    if (close_cnt > 1) qsort(close_cands, close_cnt, sizeof(Candidate), cmp_cand);
-    int close_cap = fc_on ? max_vis : (max_vis < ec.max_phys_cars ? max_vis : ec.max_phys_cars);
-    for (int k = 0; k < close_cnt && selected < close_cap; ++k) {
-        auto& a = g_ai[close_cands[k].idx];
-        a.refresh_transform |= !a.ever_visible;
-        a.selected_for_render = 1;
-        ++selected;
-    }
-
-    // 2) Sort each (distance band, horizontal screen sector) bucket
-    for (int b = 0; b < NUM_BANDS; ++b) {
-        for (int s = 0; s < NUM_SECS; ++s) {
-            if (counts[b][s] > 1) qsort(buckets[b][s], counts[b][s], sizeof(Candidate), cmp_cand);
-        }
-    }
-
-    // Fair horizontal water-filling within a band: every populated screen strip (left road,
-    // broken bridge, center, right highway) gets equal share; unused strips spill immediately.
-    auto take_band = [&](int b, int quota) {
-        while (quota > 0 && selected < max_vis) {
-            int active = 0;
-            for (int s = 0; s < NUM_SECS; ++s) {
-                if (used[b][s] < counts[b][s]) ++active;
+    } else {
+        for (int i = 0; i < g_ai_count; ++i) {
+            const auto& r = g_sel_res[i];
+            if (r.kind == 1) {
+                close_cands[close_cnt++] = {r.priority, i};
+            } else if (r.kind == 2) {
+                ++sec_cand[r.sec];
+                ++counts[r.band][r.sec];
             }
-            if (active == 0) break;
-            int per = quota / active;
-            if (per < 1) per = 1;
-            for (int s = 0; s < NUM_SECS && quota > 0 && selected < max_vis; ++s) {
-                int avail = counts[b][s] - used[b][s];
-                if (avail <= 0) continue;
-                int n = avail < per ? avail : per;
-                if (n > quota) n = quota;
-                if (n > max_vis - selected) n = max_vis - selected;
-                for (int k = 0; k < n; ++k) {
-                    auto& a = g_ai[buckets[b][s][used[b][s]++].idx];
-                    a.refresh_transform |= !a.ever_visible;
-                    a.selected_for_render = 1;
-                    ++sec_sel[s];
-                    if (b >= 2) ++far_sel;
-                    ++selected;
+        }
+        int bucket_off[NUM_BANDS][NUM_SECS]{}, write_pos[NUM_BANDS][NUM_SECS]{};
+        {
+            int off = 0;
+            for (int b = 0; b < NUM_BANDS; ++b) {
+                for (int s = 0; s < NUM_SECS; ++s) {
+                    bucket_off[b][s] = off;
+                    write_pos[b][s]  = off;
+                    off += counts[b][s];
                 }
-                quota -= n;
             }
         }
-    };
+        for (int i = 0; i < g_ai_count; ++i) {
+            const auto& r = g_sel_res[i];
+            if (r.kind == 2) {
+                bucket_pool[write_pos[r.band][r.sec]++] = {r.priority, i};
+            }
+        }
 
-    // 720-car dense highway distribution across 0..3500m with fair horizontal & depth water-filling
-    int rem_budget = max_vis - selected;
-    constexpr int shares[NUM_BANDS] = {22, 24, 22, 18, 14};
-    for (int b = 0; b < NUM_BANDS && selected < max_vis; ++b) {
-        take_band(b, rem_budget * shares[b] / 100);
-    }
-    while (selected < max_vis) {
-        int active = 0;
+        auto cmp_cand = [](const void* l, const void* r) {
+            auto& x = *(const Candidate*)l;
+            auto& y = *(const Candidate*)r;
+            return x.priority == y.priority ? x.idx - y.idx : (x.priority < y.priority ? -1 : 1);
+        };
+
+        // 1) Always guarantee solid Bullet cars right around the player (<45m, capped at 112)
+        if (close_cnt > 1) qsort(close_cands, close_cnt, sizeof(Candidate), cmp_cand);
+        int close_cap = fc_on ? max_vis : (max_vis < ec.max_phys_cars ? max_vis : ec.max_phys_cars);
+        for (int k = 0; k < close_cnt && selected < close_cap; ++k) {
+            auto& a = g_ai[close_cands[k].idx];
+            a.refresh_transform |= !a.ever_visible;
+            a.selected_for_render = 1;
+            ++selected;
+        }
+
+        // 2) Sort each (distance band, horizontal screen sector) bucket
         for (int b = 0; b < NUM_BANDS; ++b) {
             for (int s = 0; s < NUM_SECS; ++s) {
-                if (used[b][s] < counts[b][s]) { ++active; break; }
+                if (counts[b][s] > 1) qsort(&bucket_pool[bucket_off[b][s]], counts[b][s], sizeof(Candidate), cmp_cand);
             }
         }
-        if (active == 0) break;
-        int rem = max_vis - selected;
-        int per = rem / active;
-        if (per < 1) per = 1;
+
+        // Fair horizontal water-filling within a band: every populated screen strip (left road,
+        // broken bridge, center, right highway) gets equal share; unused strips spill immediately.
+        auto take_band = [&](int b, int quota) {
+            while (quota > 0 && selected < max_vis) {
+                int active = 0;
+                for (int s = 0; s < NUM_SECS; ++s) {
+                    if (used[b][s] < counts[b][s]) ++active;
+                }
+                if (active == 0) break;
+                int per = quota / active;
+                if (per < 1) per = 1;
+                for (int s = 0; s < NUM_SECS && quota > 0 && selected < max_vis; ++s) {
+                    int avail = counts[b][s] - used[b][s];
+                    if (avail <= 0) continue;
+                    int n = avail < per ? avail : per;
+                    if (n > quota) n = quota;
+                    if (n > max_vis - selected) n = max_vis - selected;
+                    for (int k = 0; k < n; ++k) {
+                        auto& a = g_ai[bucket_pool[bucket_off[b][s] + used[b][s]++].idx];
+                        a.refresh_transform |= !a.ever_visible;
+                        a.selected_for_render = 1;
+                        ++sec_sel[s];
+                        if (b >= 2) ++far_sel;
+                        ++selected;
+                    }
+                    quota -= n;
+                }
+            }
+        };
+
+        // 720-car dense highway distribution across 0..3500m with fair horizontal & depth water-filling
+        int rem_budget = max_vis - selected;
+        constexpr int shares[NUM_BANDS] = {22, 24, 22, 18, 14};
         for (int b = 0; b < NUM_BANDS && selected < max_vis; ++b) {
-            take_band(b, per);
+            take_band(b, rem_budget * shares[b] / 100);
+        }
+        while (selected < max_vis) {
+            int active = 0;
+            for (int b = 0; b < NUM_BANDS; ++b) {
+                for (int s = 0; s < NUM_SECS; ++s) {
+                    if (used[b][s] < counts[b][s]) { ++active; break; }
+                }
+            }
+            if (active == 0) break;
+            int rem = max_vis - selected;
+            int per = rem / active;
+            if (per < 1) per = 1;
+            for (int b = 0; b < NUM_BANDS && selected < max_vis; ++b) {
+                take_band(b, per);
+            }
         }
     }
     for (int s = 0; s < NUM_SECS; ++s) {
@@ -4710,6 +5272,7 @@ static void select_visible_cohort_for_frame(void* level) {
 
     int fade_cnt = 0;
     for (int i = 0; i < g_ai_count; ++i) {
+        if (g_ai[i].selected_for_render && !g_ai[i].visible_this_pass) ++g_last_fc_out;
         if (g_ai[i].selected_for_render && g_ai[i].fade_alpha < 0.995f) ++fade_cnt;
     }
     g_last_fade_cnt   = fade_cnt;
@@ -4722,6 +5285,10 @@ static void select_visible_cohort_for_frame(void* level) {
 }
 static void reset_frame_window(uint64_t now) {
     g_tele_last_ms = now;
+    g_break = {};
+    FastUpdate::setupCount=FastUpdate::soundCount=FastUpdate::inactiveCount=0;
+    FastUpdate::e0Stats=FastUpdate::postStats={};
+    g_traffic_update_us=g_traffic_updates=0;
     g_tele_frames = g_tele_sim_ticks = g_upd_ticks = g_upd_skipped = 0;
     g_prof_gm_us = g_prof_gmr_us = g_prof_sched_us = g_prof_ai_us = g_prof_tpos_us = g_prof_bullet_us = 0;
     g_prof_frust_us = g_prof_qtot_us = g_prof_rend_us = g_prof_tween_us = g_prof_light_us = 0;
@@ -4731,7 +5298,7 @@ static void reset_frame_window(uint64_t now) {
 }
 
 static void log_render_frame(uint64_t now) {
-    const EngineConfig ec = ecfg_snapshot();
+    const EngineConfig& ec = g_frame_ecfg;
     int max_vis = ec.adaptive_vis_enabled ? (int)g_adaptive_max_vis : ec.max_vis_cars;
     if (!g_last_frame_ms || now - g_last_frame_ms >= 500) {
         reset_frame_window(now);
@@ -4748,8 +5315,9 @@ static void log_render_frame(uint64_t now) {
         float lo = (float)ec.min_vis_cars;
         float hi = (float)ec.max_vis_cars;
         if (lo > hi) lo = hi;
-        if (g_ema_frame_ms > 30.f) g_adaptive_max_vis = fmaxf(lo, g_adaptive_max_vis - 4.f);
-        else if (g_ema_frame_ms < 25.f) g_adaptive_max_vis = fminf(hi, g_adaptive_max_vis + 4.f);
+        float step = fmaxf(4.f, hi * 0.006f);
+        if (g_ema_frame_ms > 30.f) g_adaptive_max_vis = fmaxf(lo, g_adaptive_max_vis - step);
+        else if (g_ema_frame_ms < 25.f) g_adaptive_max_vis = fminf(hi, g_adaptive_max_vis + step);
         if (g_adaptive_max_vis > hi) g_adaptive_max_vis = hi;
         if (g_adaptive_max_vis < lo) g_adaptive_max_vis = lo;
     } else {
@@ -4800,6 +5368,19 @@ static void log_render_frame(uint64_t now) {
         if (gl_fl < 0.0f) gl_fl = 0.0f;
         uint32_t fade_subs  = __atomic_exchange_n(&g_fade_sub_cnt,  0u, __ATOMIC_RELAXED);
         uint32_t fade_draws = __atomic_exchange_n(&g_fade_draw_cnt, 0u, __ATOMIC_RELAXED);
+        log_update_break(inv_f);
+        if(g_active_quickrace && g_race_cfg.traffic>0) {
+            auto& a=FastUpdate::e0Stats;
+            auto& b=FastUpdate::postStats;
+            ENG_DIAG("TrafficCPU updateMs=%.3f ticks=%u f8TrafficNow=%u e0/post sorted=%u/%u sortMs=%.3f/%.3f slow=%u/%u hits=%u/%u lookup=%u/%u calls=%u/%u sampleUsPerCar=%.2f/%.2f samples=%u/%u",
+                g_traffic_update_us*inv_f,g_traffic_updates,
+                FastUpdate::traffic_f8_count(*(void**)(g_base+OFF_GLOBAL_GAMELEVEL)),a.sorted,b.sorted,a.sortUs*inv_f,b.sortUs*inv_f,
+                a.slow,b.slow,a.hits,b.hits,a.lookups,b.lookups,a.traffic,b.traffic,
+                a.sampled?double(a.trafficUs)/a.sampled:0.,b.sampled?double(b.trafficUs)/b.sampled:0.,
+                a.sampled,b.sampled);
+        }
+        ENG_DIAG("FreeCamP0: direct=%d culledFar=%d flyingPaused=%d hideHud=%d",
+                 (int)g_last_fc_direct,g_last_fc_out,(int)a8hud::suspended,ec.hide_game_hud);
         ENG_DIAG("Perf1024: realFps=%.1f simHz=%.1f inQueue=%d rendered=%d emaMs=%.1f vis=%d/%d far=%d fade(%d+%d/%u/%u) sec(%d/%d/%d/%d->%d/%d/%d/%d) lod(1=%d,2=%d,low=%d) phys=%d(%dHz) rail=%d parked=%d hidP=%d | frameMs(upd=%.1f[vis=%.1f f8=%.1f e0=%.1f fx=%.1f post=%.1f phys=%.1f bt=%.1f tp=%.1f] visU=%.1f gm=%.1f(gmr=%.1f sc=%.1f ai=%.1f) gl=%.1f[q=%.1f sel=%.1f cr=%.1f tw=%.1f lm=%.1f fl=%.1f(rp=%.1f[rc=%.1f n=%d->%d] fq=%.1f[so=%.1f])] swap=%.1f mt=%d) updT=%u skip=%u ent=%zu traf=%d(p=%d)/%d glF=%u/%u/%u/%u elapsed=%ums maxDt=%u repark=%u spread=%u overload(rail=%u native=%u) infVis(sw=%u df=%u) elimFix(blk=%u cln=%u) sys(rss=%dMB tex=%d mdl=%d mhz=%d)",
                  fps, sim_hz, g_in_queue, g_rendered, g_ema_frame_ms, g_last_vis_cnt, max_vis, g_last_far_cnt,
                  g_last_fade_cnt, g_last_traf_fade_cnt, fade_subs, fade_draws,
@@ -4865,7 +5446,7 @@ static FnBulletStep orig_BulletSubStepAsync = nullptr;
 static void apply_exp_phys_rate(void* world, float dt) {
     if (!world) return;
     const bool in_garage = (*(void**)(g_base + OFF_GLOBAL_GARAGE_SCENE) != nullptr);
-    const int hz = in_garage ? 60 : ecfg_snapshot().exp_phys_hz;
+    const int hz = in_garage ? 60 : g_frame_ecfg.exp_phys_hz;
     float target = (hz >= 15 && hz < 60) ? (1.0f / (float)hz) : (1.0f / 60.0f);
     // Avoid floating-point phase jitter on exact integer dividers (30Hz = 2x, 20Hz = 3x, 15Hz = 4x)
     // where dt = 16667e-6f could leave acc = +6e-7 > 0 and trigger back-to-back steps.
@@ -4923,7 +5504,7 @@ using FnRendererFlush   = void(*)(void* rend);
 static FnSceneRenderPass orig_SceneRenderPass = nullptr;
 static FnRendererFlush   orig_RendererFlush   = nullptr;
 
-static constexpr int MAX_RP_CULL = 32768;
+static constexpr int MAX_RP_CULL = 65536;
 static void*   g_rp_cull_objs[MAX_RP_CULL];
 static uint8_t g_rp_cull_res[MAX_RP_CULL];
 static uint8_t g_rp_cull_phase[MAX_RP_CULL];
@@ -4942,14 +5523,27 @@ static FnScenePassCull  orig_ScenePassCull  = nullptr;
 static void hook_ScenePassBegin(void* rend, uint32_t passMask) {
     if (orig_ScenePassBegin) orig_ScenePassBegin(rend, passMask);
     g_rp_cull_ready = false;
-    if (g_rp_depth != 1 || !g_rp_active_scene || !g_render_level || !is_large_race()) return;
-    if (!g_frame_ecfg.mt_worker_enabled) return;
+    if (g_rp_depth != 1 || !g_rp_active_scene) return;
+    const bool recovering = !g_rp_active_pass && a8fc::g_fc_recover_main;
+    if (!recovering && (!g_render_level || !is_large_race() || !g_frame_ecfg.mt_worker_enabled)) return;
     void* scene = g_rp_active_scene;
     void** list_hdr = (void**)((char*)scene + (size_t)g_rp_active_pass * 0x18u + 0x10u);
     void** begin = (void**)list_hdr[0];
     void** end   = (void**)list_hdr[1];
     if (!begin || end <= begin) return;
     ptrdiff_t cnt = end - begin;
+    if (recovering) {
+        // Only touch the live, current list. 1bc63d8/6440/64b4 overwrite
+        // +20 during the native cull. Avoid an old high-altitude rejection
+        // in the visibility predicate that runs before it.
+        if (cnt <= MAX_RP_CULL) for (ptrdiff_t i=0;i<cnt;i++) {
+            auto* obj=(char*)begin[i];
+            if (obj && *(uint32_t*)(obj+0x20)==1) *(uint32_t*)(obj+0x20)=0;
+        }
+        g_rp_cull_cnt=g_rp_cull_cursor=0;
+        a8fc::g_fc_recover_main=false;
+        return; // first ground pass uses the native per-object cull
+    }
     if (cnt < 128 || cnt > MAX_RP_CULL) return;
     // Pre-clean active camera matrices on main thread once so Scene::IsCulled workers are 100% read-only on cam
     void** svt = *(void***)scene;
@@ -4961,7 +5555,7 @@ static void hook_ScenePassBegin(void* rend, uint32_t passMask) {
     }
     auto fn_cull = a8fc::orig_SceneCullModel ? a8fc::orig_SceneCullModel : orig_ScenePassCull;
     if (!fn_cull) return;
-    const bool fc_mode = a8fc::is_freecam_enabled() && a8fc::g_fc_in_render;
+    const bool fc_mode = a8fc::g_fc_in_render;
     uint32_t kept_per_t[a8mt::MAX_THREADS]{};
     uint64_t t0 = mono_us();
     if (fc_mode && g_rp_active_pass == 0u) {
@@ -5095,6 +5689,7 @@ static void hook_SceneRenderPass(void* scene, uint32_t passId) {
     a8fc::set_render_pass((int32_t)passId);
     uint64_t t0 = g_render_level ? mono_us() : 0;
     if (orig_SceneRenderPass) orig_SceneRenderPass(scene, passId);
+    if (!passId) a8car::main_scene();
     if (t0) g_prof_rpass_us += mono_us() - t0;
     --g_rp_depth;
     g_rp_cull_ready   = prev_ready;
@@ -5107,7 +5702,7 @@ static void hook_SceneRenderPass(void* scene, uint32_t passId) {
 }
 
 // MT-4: Parallel RenderItem* queue sort inside Renderer::FlushQueueInternal (0x1c003b8)
-static constexpr int MAX_SORT_SCRATCH = 32768;
+static constexpr int MAX_SORT_SCRATCH = 65536;
 static void* g_sort_scratch[MAX_SORT_SCRATCH];
 using FnFlushSort = void(*)(void** begin, void** end, void** cmp_pp);
 static FnFlushSort orig_FlushSort = nullptr;
@@ -5162,23 +5757,27 @@ using FnModelRender = void(*)(void* model);
 static FnModelRender orig_ModelRender = nullptr;
 
 static void hook_ModelRender(void* model) {
-    if (!model || g_fade_model_active <= 0) {
+    if (!model) {
         orig_ModelRender(model);
         return;
     }
-    float alpha = model_fade_get(model);
-    if (alpha < 0.995f) {
-        if (g_cur_render_pass == 0) {
-            float prev = g_submit_fade_alpha;
-            g_submit_fade_alpha = alpha;
-            orig_ModelRender(model);
-            g_submit_fade_alpha = prev;
-            return;
-        }
-        if (g_cur_render_pass > 0 && alpha < 0.50f) {
-            return;
+    a8audit::ModelScope sample(model, a8audit::tracing ? g_cur_render_pass : -1);
+    if (g_fade_model_active > 0) {
+        float alpha = model_fade_get(model);
+        if (alpha < 0.995f) {
+            if (g_cur_render_pass == 0) {
+                float prev = g_submit_fade_alpha;
+                g_submit_fade_alpha = alpha;
+                orig_ModelRender(model);
+                g_submit_fade_alpha = prev;
+                return;
+            }
+            if (g_cur_render_pass > 0 && alpha < 0.50f) {
+                return;
+            }
         }
     }
+    if(g_cur_render_pass==0 && a8car::traffic_model(model, orig_ModelRender)) return;
     orig_ModelRender(model);
 }
 
@@ -5187,9 +5786,9 @@ static FnRendererSubmitMesh orig_RendererSubmitMesh = nullptr;
 
 static uint32_t hook_RendererSubmitMesh(void* rend, void* geomInfo, void* renderCmd, uint32_t flag) {
     float alpha = g_submit_fade_alpha;
-    if (alpha >= 0.995f || !rend) {
+    if (!rend) return orig_RendererSubmitMesh(rend, geomInfo, renderCmd, flag);
+    if (alpha >= 0.995f && !a8audit::sampling_model())
         return orig_RendererSubmitMesh(rend, geomInfo, renderCmd, flag);
-    }
     uintptr_t opq_beg0 = *(uintptr_t*)((char*)rend + 0x33d0);
     uintptr_t opq_end0 = *(uintptr_t*)((char*)rend + 0x33d8);
     size_t opq_cnt0 = (opq_end0 >= opq_beg0) ? ((opq_end0 - opq_beg0) >> 3) : 0u;
@@ -5199,7 +5798,9 @@ static uint32_t hook_RendererSubmitMesh(void* rend, void* geomInfo, void* render
     size_t trn_cnt0 = (trn_end0 >= trn_beg0) ? ((trn_end0 - trn_beg0) >> 3) : 0u;
 
     uint32_t ok = orig_RendererSubmitMesh(rend, geomInfo, renderCmd, flag);
-    if (!ok) return ok;
+    if (a8audit::sampling_model())
+        a8car::submitted(rend, geomInfo, opq_cnt0, trn_cnt0, ok, alpha);
+    if (!ok || alpha >= 0.995f) return ok;
 
     // 1) Tag any RenderItems pushed directly into the Transparent Queue (+0x3400)
     uintptr_t trn_beg1 = *(uintptr_t*)((char*)rend + 0x3400);
@@ -5248,17 +5849,20 @@ using FnDrawRenderItem = void(*)(void* rend, void* item);
 static FnDrawRenderItem orig_DrawRenderItem = nullptr;
 
 static void hook_DrawRenderItem(void* rend, void* item) {
-    if (!item || __atomic_load_n(&g_fade_item_live, __ATOMIC_ACQUIRE) <= 0) {
+
+    if (!item) {
         orig_DrawRenderItem(rend, item);
         return;
     }
-    float alpha = fade_item_take(item);
-    if (alpha < 0.995f) {
-        float prev = g_draw_fade_alpha;
-        g_draw_fade_alpha = alpha;
-        orig_DrawRenderItem(rend, item);
-        g_draw_fade_alpha = prev;
-        return;
+    if (__atomic_load_n(&g_fade_item_live, __ATOMIC_ACQUIRE) > 0) {
+        float alpha = fade_item_take(item);
+        if (alpha < 0.995f) {
+            float prev = g_draw_fade_alpha;
+            g_draw_fade_alpha = alpha;
+            orig_DrawRenderItem(rend, item);
+            g_draw_fade_alpha = prev;
+            return;
+        }
     }
     orig_DrawRenderItem(rend, item);
 }
@@ -5270,6 +5874,7 @@ static void hook_DrawRenderItem_DrawMesh(void* geom, void* a1, void* a2, uint32_
     float alpha = g_draw_fade_alpha;
     if (alpha >= 0.995f) {
         orig_DrawMesh(geom, a1, a2, passIdx, prog, stats);
+        if (a8car::insideTask) a8car::captured(geom,a1,a2,passIdx,prog);
         return;
     }
     char* glCtx = nullptr;
@@ -5399,6 +6004,7 @@ static void hook_DrawRenderItem_DrawMesh(void* geom, void* a1, void* a2, uint32_
 
 static void hook_RendererFlush(void* rend) {
     uint64_t t0 = g_render_level ? mono_us() : 0;
+    a8car::FlushScope sample(rend);
     if (orig_RendererFlush) orig_RendererFlush(rend);
     if (t0) g_prof_rflush_us += mono_us() - t0;
 }
@@ -5410,7 +6016,77 @@ static void (*orig_UpdPost)(void*) = nullptr;
 
 static void prof_UpdVis(void* lvl)  { uint64_t t = mono_us(); orig_UpdVis(lvl);  g_prof_u_vis_us  += mono_us() - t; }
 static void prof_UpdF8(void* lvl)   { uint64_t t = mono_us(); orig_UpdF8(lvl);   g_prof_u_f8_us   += mono_us() - t; }
-static void prof_UpdE0(void* lvl)   { uint64_t t = mono_us(); orig_UpdE0(lvl);   g_prof_u_e0_us   += mono_us() - t; }
+static void prof_UpdE0(void* lvl) {
+    uint64_t t = mono_us();
+    if (is_large_race() && g_ai_count >= 24 && lvl &&
+        *((uint8_t*)lvl + 0x94a) == 0 && FastUpdate::update_order<true>(lvl)) {
+        auto* gfx = *(char**)(g_base + OFF_GLOBAL_GFX_SETTINGS);
+        void* eafe8 = *(void**)(g_base + 0x028eafe8);
+        if (gfx && eafe8) {
+            uint32_t dt_ms = *(uint32_t*)(gfx + 0x64) / 1000u;
+            ((void(*)(void*, uint32_t))(g_base + 0x01152cc4))(eafe8, dt_ms);
+            *((uint8_t*)lvl + 0x948) = 1;
+            const EngineConfig& ec = g_frame_ecfg;
+            auto& list=FastUpdate::e0List;
+            auto** initial=a8audit::at<void**>(lvl,0xe0);
+            auto** limit=a8audit::at<void**>(lvl,0xe8);
+            const bool reuse=list.start(initial,limit) &&
+                a8audit::at<uintptr_t>((void*)g_base,0x27e1e18)==g_base+OFF_CAR_E0_THUNK &&
+                a8audit::at<uintptr_t>((void*)g_base,0x27e10a0)==g_base+OFF_BIKE_E0_THUNK;
+            // 9eb6b4 snapshots count; reload begin after callbacks.
+            const size_t n=initial && limit>initial ? size_t(limit-initial) : 0;
+            for (size_t i=0;i<n;++i) {
+                void** begin = a8audit::at<void**>(lvl,0xe0);
+                void** end = a8audit::at<void**>(lvl,0xe8);
+                if (!begin || end<=begin || i>=size_t(end-begin)) break;
+                void* obj=begin[i];
+                if (!obj) continue;
+                uintptr_t fn30;
+                int ai_i=list.resolve<true>(obj,i,reuse,fn30);
+                if (!fn30) continue;
+                if (ai_i >= 0) {
+                    void* racer = (char*)obj - 0x188;
+                    const auto& a = g_ai[ai_i];
+                    bool skip = (a.tier == SimTier::Parked || a.tier == SimTier::Finished);
+                    if (!skip && !a.non_rail && a.want_rail && !racer_is_physical(a.racer)) {
+                        if (!a.selected_for_render) {
+                            uint32_t hdiv = effective_hidden_rail_div(a, ec, false);
+                            if (hdiv > 1u && ((g_sim_tick + a.ordinal) % hdiv) != 0u) skip = true;
+                        } else if (!a.allow_fx && !a.allow_lights) {
+                            uint32_t vdiv = visible_rail_div(a, ec);
+                            if (vdiv > 1u && !a.rail_stepped && ((g_sim_tick + a.ordinal) % vdiv) != 0u) skip = true;
+                        }
+                    }
+                    if (skip) {
+                        void* v=a8audit::at<void*>(racer,fn30==g_base+OFF_CAR_E0_THUNK?0x490:0x4e8);
+                        if (v && v==a.vis_cached && a8audit::at<void*>(v,0x1c8)==racer)
+                            *((uint8_t*)v + 0x232)=1; // 55f278 MarkRead
+                        continue;
+                    }
+                }
+                FastUpdate::dispatch<true>(obj,fn30);
+            }
+            *((uint8_t*)lvl + 0x948) = 0;
+            ((void(*)(void*))(g_base + 0x01152d2c))(a8audit::at<void*>((void*)g_base,0x28eafe8));
+            // A callback can request deferred deletion during this pass.
+            // 9eb6f4..760 removes null slots, retaining survivor order.
+            if (*((uint8_t*)lvl+0x94a)) {
+                void** first=a8audit::at<void**>(lvl,0xe0);
+                void** end=a8audit::at<void**>(lvl,0xe8);
+                void** dst=first;
+                for (void** src=first;src && src<end;++src) if (*src) *dst++=*src;
+                *(void***)((char*)lvl+0xe8)=dst;
+                *((uint8_t*)lvl+0x94a)=0;
+                // resolve() rechecks every survivor after compaction.
+            }
+            g_prof_u_e0_us += mono_us() - t;
+            return;
+        }
+    }
+    ++FastUpdate::e0Stats.slow;
+    orig_UpdE0(lvl);
+    g_prof_u_e0_us += mono_us() - t;
+}
 static void prof_UpdFx(void* lvl, uint32_t dt, uint32_t f) { uint64_t t = mono_us(); orig_UpdFx(lvl, dt, f); g_prof_u_fx_us += mono_us() - t; }
 static void prof_UpdPost(void* lvl) {
     if (!g_post_audit_done && is_large_race() && g_ai_count >= 100 && lvl &&
@@ -5418,7 +6094,7 @@ static void prof_UpdPost(void* lvl) {
         g_post_audit_done = true;
         void** begin = *(void***)((char*)lvl + 0x128);
         void** end   = *(void***)((char*)lvl + 0x130);
-        if (begin && end > begin && (uintptr_t)(end - begin) < 16384u) {
+        if (begin && end > begin && (uintptr_t)(end - begin) < 65536u) {
             struct VtStat { uintptr_t vt; uintptr_t fn98; uint32_t cnt; uint64_t us; };
             VtStat stats[8] = {};
             int nstats = 0;
@@ -5461,40 +6137,43 @@ static void prof_UpdPost(void* lvl) {
         }
     }
     uint64_t t = mono_us();
-    if (is_large_race() && g_ai_count >= 24 && lvl && *((uint8_t*)lvl + 0x170) == 0) {
-        const uintptr_t car_post_fn = g_base + OFF_CAR_ENTITY_POST_UPDATE;
+    if (is_large_race() && g_ai_count >= 24 && lvl && FastUpdate::update_order<false>(lvl)) {
         const EngineConfig& ec = g_frame_ecfg;
-        size_t idx_ent = 0;
-        while (true) {
-            void** begin = *(void***)((char*)lvl + 0x128);
-            void** end   = *(void***)((char*)lvl + 0x130);
-            if (!begin || end <= begin || idx_ent >= (size_t)(end - begin)) break;
-            void* ent = begin[idx_ent++];
+        auto& list=FastUpdate::postList;
+        void** initial=a8audit::at<void**>(lvl,0x128);
+        void** limit=a8audit::at<void**>(lvl,0x130);
+        const bool reuse=list.start(initial,limit) &&
+            a8audit::at<uintptr_t>((void*)g_base,0x27e1390+0x98)==g_base+OFF_CAR_ENTITY_POST_UPDATE &&
+            a8audit::at<uintptr_t>((void*)g_base,0x27e05f8+0x98)==g_base+OFF_BIKE_ENTITY_POST_UPDATE;
+        for (size_t i=0;;++i) {
+            void** begin=a8audit::at<void**>(lvl,0x128);
+            void** end=a8audit::at<void**>(lvl,0x130);
+            if (!begin || end<=begin || i>=size_t(end-begin)) break;
+            void* ent=begin[i];
             if (!ent) continue;
-            uintptr_t vt = *(uintptr_t*)ent;
-            uintptr_t fn98 = vt ? *(uintptr_t*)(vt + 0x98) : 0;
+            uintptr_t fn98;
+            int ai_i=list.resolve<false>(ent,i,reuse,fn98);
             if (!fn98) continue;
-            if (fn98 == car_post_fn) {
-                int ai_i = managed_idx(ent);
-                if (ai_i >= 0) {
-                    const auto& a = g_ai[ai_i];
-                    if (a.tier == SimTier::Parked || a.tier == SimTier::Finished) continue;
-                    if (!racer_is_physical(a.racer) && !a.allow_fx && !a.allow_lights) {
-                        uint32_t vdiv = a.selected_for_render ? visible_rail_div(a, ec)
-                                                              : (ec.hidden_rail_div > 1 ? (uint32_t)ec.hidden_rail_div : 1u);
-                        if (vdiv > 1u && !a.rail_stepped && ((g_sim_tick + a.ordinal) % vdiv) != 0u) continue;
-                    }
+            if (ai_i >= 0) {
+                const auto& a = g_ai[ai_i];
+                if (a.tier == SimTier::Parked || a.tier == SimTier::Finished) continue;
+                if (!racer_is_physical(a.racer) && !a.allow_fx && !a.allow_lights) {
+                    uint32_t vdiv = a.selected_for_render ? visible_rail_div(a, ec)
+                                                          : effective_hidden_rail_div(a, ec, false);
+                    if (vdiv > 1u && !a.rail_stepped && ((g_sim_tick + a.ordinal) % vdiv) != 0u) continue;
                 }
             }
-            ((void(*)(void*))fn98)(ent);
+            FastUpdate::dispatch<false>(ent,fn98);
         }
     } else {
+        ++FastUpdate::postStats.slow;
         orig_UpdPost(lvl);
     }
     g_prof_u_post_us += mono_us() - t;
 }
 
 static void hook_GameLevelUpdate(void* level, uint32_t dt_us) {
+    refresh_game_settings();
     if (*(void**)(g_base + OFF_GLOBAL_GARAGE_SCENE) != nullptr) {
         // GarageScene::Update calls GameLevel::Update (to tick screen fade-in 0x1D0)
         // without calling GameLevel::Render — NEVER throttle it! Also clean up any
@@ -5515,6 +6194,7 @@ static void hook_GameLevelUpdate(void* level, uint32_t dt_us) {
     }
     if (level && level == *(void**)(g_base + OFF_GLOBAL_GAMELEVEL) && !g_in_restart) {
         a8fc::set_in_race_scene(true);
+        a8fc::restore_if_requested(level);
         void* focus_r = get_focused_racer();
         a8fc::apply_live_race_modes(level, focus_r ? focus_r : g_player_racer);
         if (a8fc::is_time_frozen()) {
@@ -5551,19 +6231,26 @@ static void hook_GameLevelUpdate(void* level, uint32_t dt_us) {
     //  - Only allow a 2nd catch-up tick if tick 0 finished in <10.5ms & ema < 22ms (prevents
     //    thermal/frequency step-down from spiralling into 2-3 ticks/frame = 17-24 FPS!).
     //  - Only allow a 3rd catch-up tick if total upd < 12ms & ema < 19ms.
-    if (ecfg_snapshot().sim_catchup_guard) {
+    if (g_frame_ecfg.sim_catchup_guard) {
         if (dt_us > 25000u) dt_us = 16667u;
-        if (g_upd_since_render >= 3u ||
+        // The EMA starts at 16.6 after a pause. Don't admit an extra
+        // 9-10 ms tick before it converges on a massive starting grid.
+        if ((g_ai_count>=4096 && g_race_started && g_upd_since_render>=1u) ||
+            g_upd_since_render >= 3u ||
             (g_upd_since_render == 1u && (g_upd_frame_us >= 10500ULL || g_ema_frame_ms >= 22.0f)) ||
             (g_upd_since_render == 2u && (g_upd_frame_us >= 12000ULL || g_ema_frame_ms >= 19.0f))) {
             ++g_upd_skipped;
             return;
         }
     }
+    refresh_focused_racer();
     ++g_upd_since_render;
     ++g_upd_ticks;
     uint64_t t0 = mono_us();
+    bool prev_measuring = g_measuring_update;
+    g_measuring_update = true;
     orig_GameLevelUpdate(level, dt_us);
+    g_measuring_update = prev_measuring;
     {
         void* focus_r = get_focused_racer();
         a8fc::apply_cinema_camera_post_update(level, focus_r ? focus_r : g_player_racer);
@@ -5577,10 +6264,12 @@ using FnGameLevelRestart = void(*)(void* level, void* arg);
 static FnGameLevelRestart orig_GameLevelRestart = nullptr;
 
 static void hook_GameLevelRestart(void* level, void* arg) {
+    ++g_roster_epoch;
     bool nested = g_in_restart;
     uint64_t t0 = mono_us();
     g_in_restart = true;
     if (!nested) {
+        a8fc::restore_map(level);
         a8fc::on_race_exit_or_restart(true);
         a8cheat::reset(true);
         reset_traffic_state();
@@ -5613,7 +6302,6 @@ static uintptr_t paraboloid_path(uint8_t* level) {
 }
 
 static void prepare_frame_fade_state() {
-    g_frame_ecfg = ecfg_snapshot();
     g_fade_model_active = 0;
     g_last_traf_fade_cnt = 0;
     if (++g_fade_model_stamp == 0u) {
@@ -5648,20 +6336,40 @@ static void prepare_frame_fade_state() {
     }
 }
 
+namespace InstancedCarRenderer { static void release_previous(void* level); }
+static a8car::CameraMode inst_camera(void* level) {
+    if(a8fc::g_fc_in_render) return a8car::CameraMode::Free;
+    if(a8fc::g_cinema_owns_cam || *(void**)((char*)level+0x950)) return a8car::CameraMode::Cinema;
+    return a8car::CameraMode::Game;
+}
+
 static void hook_GameLevelRender(void* level) {
+    refresh_game_settings();
     if (!level || g_in_restart || level != *(void**)(g_base + OFF_GLOBAL_GAMELEVEL))
         return orig_GameLevelRender(level);
+    a8fc::restore_if_requested(level);
     auto* gfx = *(uint8_t**)(g_base + OFF_GLOBAL_GFX_SETTINGS);
     auto* scene = (uint8_t*)level;
+    const bool trafficInst=g_frame_ecfg.gpu_instancing && g_traffic_started && g_traffic_hooked &&
+        g_active_quickrace && g_race_cfg.traffic>0 && a8cheat::is_singleplayer_allowed();
     if (!is_large_race()) {
+        InstancedCarRenderer::release_previous(level);
         if (!gfx[0x251] && !scene[0xd8]) {
             void* focus_r = get_focused_racer();
             const Vec3f* rpos = entity_get_pos(focus_r ? focus_r : g_player_racer);
             a8fc::Vec3 fc_fb = valid_pos(rpos) ? a8fc::Vec3{rpos->x, rpos->y, rpos->z} : a8fc::Vec3{0.f, 0.f, 5.f};
             a8fc::ScopedFreeCam fc_guard(level, &fc_fb, valid_pos(rpos));
             prepare_frame_fade_state();
+            const auto ms=mono_ms();
+            bool trafficCapture=a8car::start(false,ms,trafficInst,inst_camera(level),
+                                             g_frame_ecfg.gpu_inst_min_dist_m);
+            if(trafficCapture) a8audit::begin_gt(ms,false,true);
             g_in_gamelevel_render = true;
             orig_GameLevelRender(level);
+            if(trafficCapture) {
+                a8car::finish(0);
+                a8audit::end_gt();
+            }
             g_in_gamelevel_render = false;
             return;
         }
@@ -5670,13 +6378,14 @@ static void hook_GameLevelRender(void* level) {
     g_upd_since_render = 0;
     g_upd_frame_us = 0;
     if (gfx[0x251] || scene[0xd8]) {
+        InstancedCarRenderer::release_previous(level);
         g_last_frame_ms = 0;
         return orig_GameLevelRender(level);
     }
     auto* track = *(uint8_t**)(g_base + 0x028e32b8);
     // On heavy water/ice tracks (Iceland, Venice), also skip Refraction (gfx+0x327) and
     // Shadow Map (gfx+0x285) passes under sustained GPU/frame pressure, recovering automatically.
-    const EngineConfig ec_pass = ecfg_snapshot();
+    const EngineConfig& ec_pass = g_frame_ecfg;
     g_reduce_road   = !ec_pass.pass_road_refl;
     g_reduce_para   = !ec_pass.pass_para_refract;
     g_reduce_shadow = !ec_pass.pass_shadow_map;
@@ -5689,29 +6398,46 @@ static void hook_GameLevelRender(void* level) {
     g_last_gl_flags[1] = scene[0x631] && gfx[0x2b5] && *(void**)(scene + 0x5c0) && *(void**)(gfx + 0x1c8);
     g_last_gl_flags[2] = scene[0x632] && gfx[0x285];
     g_last_gl_flags[3] = !!gfx[0x327];
+    refresh_focused_racer();
     g_render_level = level;
     g_frame_queued = false;
+    const uint64_t frame_time = mono_ms();
+    // Decide after ScopedFreeCam has installed (or restored) the camera.
     uint64_t start = mono_us();
     {
         void* focus_r = get_focused_racer();
         const Vec3f* rpos = entity_get_pos(focus_r ? focus_r : g_player_racer);
         a8fc::Vec3 fc_fb = valid_pos(rpos) ? a8fc::Vec3{rpos->x, rpos->y, rpos->z} : a8fc::Vec3{0.f, 0.f, 5.f};
         a8fc::ScopedFreeCam fc_guard(level, &fc_fb, valid_pos(rpos));
+        const auto mode=inst_camera(level);
+        const bool want=a8car::racer_request(g_frame_ecfg,mode,g_race_started,
+            a8cheat::is_singleplayer_allowed(),g_ai_count);
+        bool capture_cars=a8car::start(want,frame_time,trafficInst,mode,g_frame_ecfg.gpu_inst_min_dist_m);
+        a8audit::begin_gt(frame_time,g_frame_ecfg.diag_log_enabled && g_race_started && g_ai_count>0,capture_cars);
         prepare_frame_fade_state();
         g_in_gamelevel_render = true;
         orig_GameLevelRender(level);
+        a8car::finish(g_in_queue);
+        if(!g_frame_queued) InstancedCarRenderer::release_previous(level);
         g_in_gamelevel_render = false;
     }
     g_render_level = nullptr;
     gfx[0x327] = sv_refract;
     gfx[0x285] = sv_shadow;
-    if (!g_frame_queued) return;
     uint64_t finish = mono_us();
+    a8audit::end_gt();
+    if (!g_frame_queued) return;
     g_prof_glrend_us += finish - start;
     log_render_frame(finish / 1000);
 }
 
 static void apply_rail_tween(void* vis, AiSlot& a);
+namespace InstancedCarRenderer {
+static void prepare(void*);
+static bool skip_tween(int);
+static bool route(int);
+static void upload();
+}
 using FnQueue = void(*)(void*);
 static FnQueue orig_RenderEntityQueue;
 static void hook_RenderEntityQueue(void* level) {
@@ -5724,22 +6450,22 @@ static void hook_RenderEntityQueue(void* level) {
         g_load.render_queue = pending_textures();
         report_load();
     }
+    refresh_focused_racer();
     select_visible_cohort_for_frame(level);
     g_in_queue = g_rendered = 0;
-    void** begin = *(void***)((char*)level + 0x140);
-    void** end = *(void***)((char*)level + 0x148);
-    for (void** p = begin; p && p < end; ++p) {
-        int i = managed_idx(*p);
-        if (i >= 0 && g_ai[i].selected_for_render) ++g_in_queue;
-    }
     g_prof_frust_us += mono_us() - start;
+    // The render vector dirties on entity registration too. Preserve
+    // native order, then use the same route as a clean frame.
+    FastUpdate::sort_if_dirty(level,0x173,0x140,0x9ee670,0x9400ac8c,0xa198a0,0x9f5790);
+    InstancedCarRenderer::prepare(level);
     // MT-2: Parallel batch 60Hz rail tween + Node::SetTRS + Model::UpdateNodeHierarchy
     if (g_frame_ecfg.mt_worker_enabled && g_frame_ecfg.vis_rail_tween && g_ai_count > 0) {
         static int g_mt_tw_idx[MAX_TRACKED_AI];
         int tw_cnt = 0;
         for (int i = 0; i < g_ai_count; ++i) {
             const auto& a = g_ai[i];
-            if (!a.selected_for_render || a.refresh_transform || a.tween_valid < 2 || a.tween_applied_tick == g_sim_tick) continue;
+            if (InstancedCarRenderer::skip_tween(i)) continue;
+            if (!a.selected_for_render || !a.visible_this_pass || a.refresh_transform || a.tween_valid < 2 || a.tween_applied_tick == g_sim_tick) continue;
             if (!a.vis_cached || !a.racer || *(void**)((char*)a.vis_cached + 0x1c8) != a.racer) continue;
             if (racer_is_physical(a.racer) || visible_rail_div(a, g_frame_ecfg) <= 1u) continue;
             g_mt_tw_idx[tw_cnt++] = i;
@@ -5755,7 +6481,39 @@ static void hook_RenderEntityQueue(void* level) {
             g_prof_tween_us += mono_us() - tw0;
         }
     }
-    orig_RenderEntityQueue(level);
+    if (*((uint8_t*)level + 0x173) == 0) {
+        const uintptr_t car_rend_fn  = g_base + OFF_CAR_ENTITY_RENDER;
+        const uintptr_t bike_rend_fn = g_base + OFF_BIKE_ENTITY_RENDER;
+        size_t idx_ent = 0;
+        while (true) {
+            void** begin = *(void***)((char*)level + 0x140);
+            void** end   = *(void***)((char*)level + 0x148);
+            if (!begin || end <= begin || idx_ent >= (size_t)(end - begin)) break;
+            void* ent = begin[idx_ent++];
+            if (!ent) continue;
+            uintptr_t vt = *(uintptr_t*)ent;
+            uintptr_t fn100 = vt ? *(uintptr_t*)(vt + 0x100) : 0;
+            if (!fn100) continue;
+            if (fn100 == car_rend_fn || fn100 == bike_rend_fn) {
+                int ai_i = managed_idx(ent);
+                if (ai_i >= 0) {
+                    if (!g_ai[ai_i].selected_for_render || !g_ai[ai_i].visible_this_pass) continue;
+                    ++g_in_queue;
+                    if (fn100 == car_rend_fn && InstancedCarRenderer::route(ai_i)) continue;
+                }
+            }
+            ((void(*)(void*))fn100)(ent);
+        }
+        InstancedCarRenderer::upload();
+    } else {
+        void** begin = *(void***)((char*)level + 0x140);
+        void** end   = *(void***)((char*)level + 0x148);
+        for (void** p = begin; p && p < end; ++p) {
+            int i = managed_idx(*p);
+            if (i >= 0 && g_ai[i].selected_for_render && g_ai[i].visible_this_pass) ++g_in_queue;
+        }
+        orig_RenderEntityQueue(level);
+    }
     g_prof_qtot_us += mono_us() - start;
     g_queue_active = false;
 }
@@ -5808,8 +6566,7 @@ static void hook_AiCtrlUpdate(void* ctrl, uint32_t dt) {
             bool is_vis_throttled = false;
             if (ec.hidden_rail_div > 1 && a.tier == SimTier::HiddenRail && !a.selected_for_render &&
                 !(a.in_frustum && a.dist2 <= wake_d * wake_d)) {
-                div = (uint32_t)ec.hidden_rail_div;
-                if (a.dist2 > 300.0f * 300.0f && div < 32u) div *= 2u;
+                div = effective_hidden_rail_div(a, ec, true);
             } else if (a.selected_for_render && !racer_is_physical(a.racer)) {
                 div = visible_rail_div(a, ec);
                 is_vis_throttled = (div > 1u);
@@ -5876,7 +6633,7 @@ static void hook_AiCtrlUpdate(void* ctrl, uint32_t dt) {
                 a.map_prev_pos    = prev_p;
                 a.map_curr_pos    = *p;
                 a.map_step_ms     = g_race_elapsed_ms;
-                a.map_dur_ms      = (dt >= 16u && dt <= 2000u) ? dt : 50u;
+                a.map_dur_ms      = (dt >= 16u && dt <= 4000u) ? dt : 50u;
                 a.map_tween_valid = 2;
             } else {
                 a.map_prev_pos    = a.map_curr_pos = *p;
@@ -5915,7 +6672,7 @@ static bool hook_UpdateRailMode(void* ctrl, uint32_t dt) {
         ? a8cheat::scale_rail_ai_dt(dt, g_sim_tick + (uint32_t)(uintptr_t)ctrl)
         : dt;
     if (!is_large_race()) {
-        if (ecfg_snapshot().ai_equal_forks) {
+        if (g_frame_ecfg.ai_equal_forks) {
             apply_equal_fork_routing(ctrl, 120.0f);
         }
         return orig_UpdateRailMode(ctrl, rail_dt);
@@ -6083,8 +6840,7 @@ static FnUpdateRoute orig_UpdateRoute = nullptr;
 
 static void hook_UpdateRoute(void* ctrl, uint32_t dt) {
     if (!ctrl) return;
-    bool eq = is_large_race() ? (g_frame_ecfg.ai_equal_forks != 0)
-                              : (ecfg_snapshot().ai_equal_forks != 0);
+    bool eq = g_frame_ecfg.ai_equal_forks != 0;
     if (!eq) {
         orig_UpdateRoute(ctrl, dt);
         return;
@@ -6672,13 +7428,51 @@ static inline void sync_bike_rider_hierarchy(void* vis) {
     ((void(*)(void*, void*))(g_base + OFF_MODEL_UPDATE_NODE_HIER))(rider_mdl, rider_root);
 }
 
-static void apply_rail_tween(void* vis, AiSlot& a) {
-    if (!vis || !g_frame_ecfg.vis_rail_tween || a.tween_valid < 2) return;
-    void* model = *(void**)((char*)vis + 0x40);
-    if (!model) return;
-    void* root = *(void**)((char*)model + 0x70);
-    if (!root) return;
+// Fast path only for verified rigid slots. All other layouts use the full
+// native hierarchy. A rigid MeshInstance is exactly 0x60 bytes. Never
+// interpret its one-past-end address as a bone palette.
+struct RigidWalk {
+    void* nodes[12];
+    unsigned count;
+    bool collect(void* model, void* root) {
+        a8audit::Slots slots{};
+        if (!a8audit::slots_for(model, slots) || slots.count > 64) return false;
+        count = 0;
+        bool any = false;
+        for (unsigned s=0; s<slots.count; ++s) {
+            auto* slot = slots.begin + s*0x78;
+            auto* mi = slots.active(slot);
+            if (!mi) continue;
+            auto* md = *(char**)(mi+0x10);
+            if (!md || md[8]) return false;
+            any = true;
+            void* cur = *(void**)(slot+0x68);
+            void* chain[8];
+            unsigned n = 0;
+            while (cur && cur != root && n < 8) {
+                chain[n++] = cur;
+                cur = *(void**)((char*)cur+0xd8);
+            }
+            if (cur != root) return false;
+            while (n) {
+                void* child = chain[--n];
+                unsigned i = 0;
+                while (i < count && nodes[i] != child) ++i;
+                if (i != count) continue;
+                if (count == 12) return false;
+                nodes[count++] = child;
+            }
+        }
+        return any;
+    }
+    void update(void* root) const {
+        auto fn = (void(*)(void*))(g_base+OFF_NODE_UPDATE_WORLD_MAT);
+        fn(root);
+        for (unsigned i=0; i<count; ++i) fn(nodes[i]);
+    }
+};
 
+static void rail_pose(const AiSlot& a,Vec3f& pos,Quat4f& rot) {
     float alpha = 1.0f;
     if (a.tween_dur_ms > 0u) {
         int32_t elapsed = (int32_t)(g_race_elapsed_ms - a.tween_step_ms);
@@ -6687,7 +7481,7 @@ static void apply_rail_tween(void* vis, AiSlot& a) {
         else alpha = (float)elapsed / (float)a.tween_dur_ms;
     }
 
-    Vec3f pos{
+    pos = Vec3f{
         a.tween_prev_pos.x + (a.tween_curr_pos.x - a.tween_prev_pos.x) * alpha,
         a.tween_prev_pos.y + (a.tween_curr_pos.y - a.tween_prev_pos.y) * alpha,
         a.tween_prev_pos.z + (a.tween_curr_pos.z - a.tween_prev_pos.z) * alpha
@@ -6696,7 +7490,7 @@ static void apply_rail_tween(void* vis, AiSlot& a) {
     Quat4f q2 = a.tween_curr_rot;
     float dot = q1.x * q2.x + q1.y * q2.y + q1.z * q2.z + q1.w * q2.w;
     if (dot < 0.0f) { q2.x = -q2.x; q2.y = -q2.y; q2.z = -q2.z; q2.w = -q2.w; }
-    Quat4f rot{
+    rot = Quat4f{
         q1.x + (q2.x - q1.x) * alpha,
         q1.y + (q2.y - q1.y) * alpha,
         q1.z + (q2.z - q1.z) * alpha,
@@ -6709,86 +7503,29 @@ static void apply_rail_tween(void* vis, AiSlot& a) {
     } else {
         rot = a.tween_curr_rot;
     }
-    bool did_fast_lod5 = false;
-    if (a.target_lod >= 5 && *((uint8_t*)model + 0xc4) != 0) {
-        // Fast path for far single-mesh LOD5 cars: update ONLY root + the 1..2 nodes
-        // actually bound to the active LOD5 submesh(es), skipping ~40 invisible wheel/door nodes!
-        void* def = *(void**)((char*)model + 0x40);
-        char* subs = *(char**)((char*)model + 0x90);
-        if (def && subs) {
-            uintptr_t sb = *(uintptr_t*)((char*)def + 0x128);
-            uintptr_t se = *(uintptr_t*)((char*)def + 0x130);
-            size_t nsub = (se > sb) ? ((se - sb) >> 5) : 0u;
-            int32_t lod = *(int32_t*)((char*)model + 0x88);
-            int32_t lod_off = *(int32_t*)((char*)model + 0x8c);
-            if (lod_off != 0) {
-                lod += lod_off;
-                if (lod < 1) lod = 1;
-                int32_t max_lod = *(int32_t*)((char*)def + 0x140);
-                if (lod > max_lod) lod = max_lod;
-            }
-            if (lod >= 0 && lod <= 6 && nsub > 0u && nsub <= 64u) {
-                void* active_nodes[4];
-                int active_cnt = 0;
-                bool ok = true;
-                for (size_t s = 0; s < nsub && ok; ++s) {
-                    char* slot = subs + s * 0x78u;
-                    if (!*(uint8_t*)(slot + 0x74) || !*(uint8_t*)(slot + 0x75)) continue;
-                    char* mi = *(char**)(slot + 0x38u + (size_t)lod * 8u);
-                    if (!mi || !*(uint8_t*)(mi + 0x58)) continue;
-                    char* mdef = *(char**)(mi + 0x10);
-                    char* pnodes = *(char**)(mi + 0x60);
-                    if (!mdef) { ok = false; break; }
-                    uint32_t nparts = *(uint32_t*)(mdef + 0x0c);
-                    char** parts = *(char***)(mdef + 0x10);
-                    if (!parts || nparts > 8u) { ok = false; break; }
-                    for (uint32_t p = 0; p < nparts && ok; ++p) {
-                        char* part = parts[p];
-                        uint16_t nbones = part ? *(uint16_t*)(part + 0xb2) : 0u;
-                        if (nbones == 0u) continue;
-                        if ((uintptr_t)pnodes < 0x10000000ULL) { ok = false; break; }
-                        void** bnodes = *(void***)(pnodes + (size_t)p * 0x50u + 0x08u);
-                        if (!bnodes) { ok = false; break; }
-                        for (uint16_t b = 0; b < nbones; ++b) {
-                            void* nd = bnodes[b];
-                            if (!nd || nd == root) continue;
-                            bool dup = false;
-                            for (int q = 0; q < active_cnt; ++q) { if (active_nodes[q] == nd) { dup = true; break; } }
-                            if (!dup) {
-                                if (active_cnt >= 4) { ok = false; break; }
-                                active_nodes[active_cnt++] = nd;
-                            }
-                        }
-                    }
-                }
-                if (ok) {
-                    ((void(*)(void*, const Vec3f*, const Quat4f*, const Vec3f*))(g_base + OFF_NODE_SET_TRS_LOCAL))(
-                        root, &pos, &rot, &a.tween_scale);
-                    auto fn_upd_node = (void(*)(void*))(g_base + OFF_NODE_UPDATE_WORLD_MAT);
-                    fn_upd_node(root);
-                    for (int q = 0; q < active_cnt; ++q) {
-                        void* chain[4];
-                        int depth = 0;
-                        void* cur = active_nodes[q];
-                        while (cur && cur != root && depth < 4) {
-                            chain[depth++] = cur;
-                            cur = *(void**)((char*)cur + 0xd8);
-                        }
-                        for (int d = depth - 1; d >= 0; --d) fn_upd_node(chain[d]);
-                    }
-                    did_fast_lod5 = true;
-                }
-            }
-        }
-    }
-    if (!did_fast_lod5) {
+}
+static void apply_rail_tween(void* vis, AiSlot& a) {
+    if (!vis || !g_frame_ecfg.vis_rail_tween || a.tween_valid < 2) return;
+    void* model = *(void**)((char*)vis + 0x40);
+    if (!model) return;
+    void* root = *(void**)((char*)model + 0x70);
+    if (!root) return;
+
+    Vec3f pos; Quat4f rot;
+    rail_pose(a,pos,rot);
+    RigidWalk walk;
+    if (a.target_lod != 5 || !*((uint8_t*)model+0xc4) || !walk.collect(model, root)) {
         ((void(*)(void*, const Vec3f*, const Quat4f*, const Vec3f*))(g_base + OFF_NODE_SET_TRS))(
             root, &pos, &rot, &a.tween_scale);
+        a.tween_applied_tick = g_sim_tick;
+        return; // let native bounds/version tracking handle the fallback
     }
-    // Sync 0xa4 so Model::UpdateWorldBounds (0x1bbb750) skips redundant 2nd node walk.
+    ((void(*)(void*, const Vec3f*, const Quat4f*, const Vec3f*))(g_base + OFF_NODE_SET_TRS_LOCAL))(
+        root, &pos, &rot, &a.tween_scale);
+    walk.update(root);
     uint32_t dirty_ver = *(uint32_t*)((char*)model + 0xa0);
     *(uint32_t*)((char*)model + 0xa4) = dirty_ver;
-    if (a.target_lod >= 5 && *((uint8_t*)model + 0xc4) != 0) {
+    {
         float r = *(float*)((char*)model + 0x14);
         if (!(r >= 2.8f && r <= 6.5f)) r = 3.5f;
         float* mf = (float*)model;
@@ -6805,6 +7542,47 @@ static void apply_rail_tween(void* vis, AiSlot& a) {
         *(uint32_t*)((char*)model + 0xa8) = dirty_ver;
     }
     a.tween_applied_tick = g_sim_tick;
+}
+
+static void sync_lod5_after_xform(void* vis, const AiSlot& a) {
+    if (!vis || a.target_lod < 5) return;
+    void* model = *(void**)((char*)vis + 0x40);
+    if (!model || *((uint8_t*)model + 0xc4) == 0) return;
+    uint32_t dirty_ver = *(uint32_t*)((char*)model + 0xa0);
+    if (*(uint32_t*)((char*)model + 0xa4) == dirty_ver && *(uint32_t*)((char*)model + 0xa8) == dirty_ver) return;
+    void* root = *(void**)((char*)model + 0x70);
+    if (!root) return;
+    Vec3f pos;
+    memcpy(&pos, (const char*)root + 0x68, sizeof(pos));
+    if (!valid_pos(&pos)) return;
+    RigidWalk walk;
+    if (!walk.collect(model,root)) return;
+    walk.update(root);
+    float r = *(float*)((char*)model + 0x14);
+    if (!(r >= 2.8f && r <= 6.5f)) r = 3.5f;
+    float* mf = (float*)model;
+    mf[0x08 / 4] = pos.x;
+    mf[0x0c / 4] = pos.y;
+    mf[0x10 / 4] = pos.z;
+    mf[0x14 / 4] = r;
+    mf[0x24 / 4] = pos.x - r;
+    mf[0x28 / 4] = pos.y - r;
+    mf[0x2c / 4] = pos.z - r;
+    mf[0x30 / 4] = pos.x + r;
+    mf[0x34 / 4] = pos.y + r;
+    mf[0x38 / 4] = pos.z + r;
+    *(uint32_t*)((char*)model + 0xa4) = dirty_ver;
+    *(uint32_t*)((char*)model + 0xa8) = dirty_ver;
+}
+
+// Full-rate rail cars do not have a tween pair. Publish only a completed
+// native transform for this exact tick and model. Do not advance the sim.
+static void record_native_pose(void* vis,AiSlot& a,bool throttled) {
+    a.native_pose_model=nullptr;
+    if(throttled || !a.want_rail || a.non_rail || !a.racer || racer_is_physical(a.racer)) return;
+    a.tween_valid=0;
+    a.native_pose_tick=g_sim_tick;
+    a.native_pose_model=*(void**)((char*)vis+0x40);
 }
 
 static void capture_rail_tween_keyframe(void* vis, AiSlot& a) {
@@ -6846,7 +7624,7 @@ static void capture_rail_tween_keyframe(void* vis, AiSlot& a) {
 }
 
 static bool allow_render(void* vis, AiSlot& a) {
-    if (!a.selected_for_render) return false;
+    if (!a.selected_for_render || (g_queue_active && !a.visible_this_pass)) return false;
     const uint32_t vdiv = visible_rail_div(a, g_frame_ecfg);
     const bool is_throttled_rail = (vdiv > 1u && !racer_is_physical(a.racer));
     if (a.refresh_transform && orig_CarVisXform) {
@@ -6856,6 +7634,8 @@ static bool allow_render(void* vis, AiSlot& a) {
         a.rail_stepped = 0;
         orig_CarVisXform(vis, false);
         if (capture) capture_rail_tween_keyframe(vis, a);
+        sync_lod5_after_xform(vis, a);
+        record_native_pose(vis,a,is_throttled_rail);
         g_prof_tween_us += mono_us() - t0;
     } else if (is_throttled_rail && g_frame_ecfg.vis_rail_tween &&
                a.tween_valid == 2 && a.tween_applied_tick != g_sim_tick) {
@@ -6877,7 +7657,10 @@ static float eval_entity_fade(EntityFadeState* tab, uint32_t cap, void* ent,
     for (uint32_t i = 0; i < 16u; ++i) {
         auto& e = tab[(h + i) & (cap - 1u)];
         if (e.entity == ent) { slot = &e; break; }
-        if (e.entity == nullptr && !slot) slot = &e;
+        if (!e.entity) { if(!slot) slot=&e; break; }
+        // Recycle expired slots as TrafficManager releases and respawns
+        // cars. Continue probing for a more recent match before reuse.
+        if(!slot && uint32_t(g_fade_model_stamp-e.stamp)>4u) slot=&e;
     }
     if (!slot) {
         return cur_nocoll ? compute_nocoll_fade_target(d2, ec) : 1.0f;
@@ -6885,7 +7668,7 @@ static float eval_entity_fade(EntityFadeState* tab, uint32_t cap, void* ent,
     if (slot->entity == ent && slot->stamp == g_fade_model_stamp) {
         return slot->alpha;
     }
-    bool is_new = (slot->entity != ent) || (g_fade_model_stamp > slot->stamp + 4u);
+    bool is_new = (slot->entity != ent) || (uint32_t(g_fade_model_stamp-slot->stamp)>4u);
     float prev_alpha = is_new ? 1.0f : slot->alpha;
     uint8_t locked   = is_new ? 0u   : slot->nocoll_locked;
     if (!cur_nocoll && prev_alpha >= 0.995f) {
@@ -6919,7 +7702,8 @@ static float eval_small_racer_fade(void* racer) {
 }
 
 static void hook_BikeVisRender(void* vis, void* plane) {
-    if (vis && a8fc::is_freecam_enabled()) {
+    if (a8audit::tracing && vis && (a8audit::active || a8car::racerEnabled)) a8audit::mark_vehicle(vis, true);
+    if (vis && a8fc::g_fc_in_render) {
         a8fc::mark_vehicle_model(*(void**)((char*)vis + 0x40));
         a8fc::mark_vehicle_model(*(void**)((char*)vis + 0x380));
     }
@@ -6972,7 +7756,8 @@ static void hook_BikeVisRender(void* vis, void* plane) {
 }
 
 static void hook_CarVisRender(void* vis, void* plane) {
-    if (vis && a8fc::is_freecam_enabled()) {
+    if (a8audit::tracing && vis && (a8audit::active || a8car::racerEnabled)) a8audit::mark_vehicle(vis, false);
+    if (vis && a8fc::g_fc_in_render) {
         a8fc::mark_vehicle_model(*(void**)((char*)vis + 0x40));
     }
     if (is_large_race() && vis) {
@@ -6980,6 +7765,7 @@ static void hook_CarVisRender(void* vis, void* plane) {
         int idx = managed_idx(racer);
         if (idx >= 0) {
             auto& a = g_ai[idx];
+            if (a.vis_cached != vis) invalidate_visual(a);
             a.vis_cached = vis;
             if (!allow_render(vis, a)) return;
 
@@ -7059,12 +7845,15 @@ static void hook_CarVisUpdateLight(void* vis, uint32_t tick) {
                 return;
             }
             a.light_inited = 1;
+            ++a.paint_epoch;
         }
     }
     uint64_t t0 = is_large_race() ? mono_us() : 0;
     orig_CarVisUpdateLight(vis, tick);
     if (t0) g_prof_light_us += mono_us() - t0;
 }
+
+#include "a8pp_car_renderer.h"
 
 using FnCarVisUpdateLod = void(*)(void* vis, void* model);
 static FnCarVisUpdateLod orig_CarVisUpdateLod = nullptr;
@@ -7094,6 +7883,7 @@ static uint32_t lowest_mesh(char* model, char* base, uint32_t max_lod) {
 }
 
 static void hook_CarVisUpdateLod(void* vis, void* model) {
+    const uint64_t oldLod = model ? a8audit::at<uint64_t>(model,0x88) : 0;
     orig_CarVisUpdateLod(vis, model);
     if (is_large_race() && vis && model) {
         void* racer = *(void**)((char*)vis + 0x1c8);
@@ -7112,6 +7902,7 @@ static void hook_CarVisUpdateLod(void* vis, void* model) {
             if (far) *(uint32_t*)((char*)model + 0x8c) = 0;
             *(uint8_t*)((char*)model + 0xc5)  = 0;
             *(uint32_t*)((char*)model + 0x88) = lod;
+            if (oldLod != a8audit::at<uint64_t>(model,0x88)) invalidate_visual(g_ai[idx]);
             if (!g_submesh_audit_done && far && g_rendered >= 300) {
                 g_submesh_audit_done = true;
                 char* sub = *(char**)((char*)model + 0x90);
@@ -7159,11 +7950,17 @@ static void hook_CarVisXform(void* vis, bool flag) {
                     a.rail_stepped = 0;
                     orig_CarVisXform(vis, flag);
                     if (capture) capture_rail_tween_keyframe(vis, a);
+                    sync_lod5_after_xform(vis, a);
+                    record_native_pose(vis,a,is_throttled_rail);
                     return;
                 } else if (is_throttled_rail && !a.rail_stepped) {
                     return;
                 } else if (!is_throttled_rail) {
                     a.tween_valid = 0;
+                    orig_CarVisXform(vis, flag);
+                    sync_lod5_after_xform(vis, a);
+                    record_native_pose(vis,a,false);
+                    return;
                 }
             }
         }
@@ -7312,7 +8109,7 @@ static uint32_t repl_ShouldBlinkHide(void* vis) {
     if (!rvt) return 0;
     bool invuln = ((bool(*)(void*))rvt[0x4e8 / 8])(racer);
 
-    const EngineConfig ec = ecfg_snapshot();
+    const EngineConfig& ec = g_frame_ecfg;
     bool is_player = (g_player_racer ? (racer == g_player_racer) : (racer == get_focused_racer()));
     if (!is_player) {
         if (ec.ai_blink_max_ms <= 0) return 0;
@@ -7440,7 +8237,7 @@ static void hook_RacerStatsUpdate(void* stats, uint32_t dt) {
             const EngineConfig& ec = g_frame_ecfg;
             uint32_t div = 1u;
             if (ec.hidden_rail_div > 1 && a.tier == SimTier::HiddenRail && !a.selected_for_render) {
-                div = (uint32_t)ec.hidden_rail_div;
+                div = effective_hidden_rail_div(a, ec, false);
             } else if (a.selected_for_render && !racer_is_physical(a.racer)) {
                 div = visible_rail_div(a, ec);
             }
@@ -7465,6 +8262,7 @@ static void link_roster(void* self, bool restart) {
     auto* s = (char*)self;
     void* player = *(void**)(s + 0x48);
     if (player) g_player_racer = player;
+    refresh_focused_racer();
     uintptr_t begin = *(uintptr_t*)(s + 0x10), end = *(uintptr_t*)(s + 0x18);
     size_t roster_n = (begin && end > begin && (end - begin) % 0x18 == 0) ? ((end - begin) / 0x18) : 0;
     if (!is_large_race() && !(restart && roster_n > 24)) return;
@@ -7531,6 +8329,7 @@ static void link_roster(void* self, bool restart) {
     }
     if (restart) {
         g_spawned_ai_total = ai_idx;
+        refresh_large_flag();
         ENG_DIAG("Restart link_roster done: AI=%d grid=%d railSynced=%d visRestored=%d sampleSeg=%u->%u",
                  ai_idx, g_native_grid_spots, rail_synced, restored_vis, sample_old_seg, sample_new_seg);
     }
@@ -7742,6 +8541,13 @@ static thread_local bool g_in_set_vis_def = false;
 // + rebuild SkidMarks/Lights/Particles on the main thread!
 static void run_set_visual_def_guarded(FnSetVisualDef orig_fn, void* vis, void* def) {
     if (!orig_fn) return;
+    if (vis && is_large_race()) {
+        int i = find_by_racer(a8audit::at<void*>(vis,0x1c8));
+        if (i >= 0) {
+            invalidate_visual(g_ai[i]);
+            g_ai[i].light_inited = 0;
+        }
+    }
     if (!is_large_race() || g_in_restart || !vis || g_in_set_vis_def) {
         orig_fn(vis, def);
         return;
@@ -7939,16 +8745,17 @@ extern "C" void a8eng_infect_spread(void* gm) {
     void** beg = *(void***)((char*)gm + 0xb8);
     void** end = *(void***)((char*)gm + 0xc0);
     if (!beg || end <= beg) return;
+    static constexpr size_t INF_MAX_RACERS = (size_t)MAX_TRACKED_AI + 64u;
     size_t count = (size_t)(end - beg);
-    if (count > 4096) count = 4096;
+    if (count > INF_MAX_RACERS) count = INF_MAX_RACERS;
 
-    static constexpr int INF_GRID_BUCKETS = 4096;
+    static constexpr int INF_GRID_BUCKETS = 16384;
     static constexpr float INF_CELL = 20.0f;
     static constexpr float INF_INV_CELL = 1.0f / INF_CELL;
-    static int16_t head[INF_GRID_BUCKETS];
-    static int16_t next_idx[4096];
-    static Vec3f   pos_cache[4096];
-    static uint8_t inf_source[4096];
+    static int32_t head[INF_GRID_BUCKETS];
+    static int32_t next_idx[INF_MAX_RACERS];
+    static Vec3f   pos_cache[INF_MAX_RACERS];
+    static uint8_t inf_source[INF_MAX_RACERS];
 
     memset(head, 0xff, sizeof(head));
 
@@ -7984,7 +8791,7 @@ extern "C" void a8eng_infect_spread(void* gm) {
             int cy = (int)floorf(p->y * INF_INV_CELL);
             uint32_t b = cell_hash(cx, cy);
             next_idx[i] = head[b];
-            head[b] = (int16_t)i;
+            head[b] = (int32_t)i;
             ++n_healthy;
         }
     }
@@ -7998,9 +8805,9 @@ extern "C" void a8eng_infect_spread(void* gm) {
         int cy = (int)floorf(p1.y * INF_INV_CELL);
         for (int dy = -1; dy <= 1; ++dy) {
             for (int dx = -1; dx <= 1; ++dx) {
-                int16_t* link = &head[cell_hash(cx + dx, cy + dy)];
+                int32_t* link = &head[cell_hash(cx + dx, cy + dy)];
                 while (*link >= 0) {
-                    int16_t j = *link;
+                    int32_t j = *link;
                     const Vec3f& p2 = pos_cache[j];
                     float ddx = p1.x - p2.x, ddy = p1.y - p2.y, ddz = p1.z - p2.z;
                     if (ddx * ddx + ddy * ddy + ddz * ddz >= 400.0f) {
@@ -8050,14 +8857,10 @@ static uint32_t repl_GetElimIntervalMs(void* race) {
 
 // ============================================================================
 // Hook 12: Traffic Flow Override + Ghost-Rail Active-Bubble + Multi-Lane Spread
-//  - Expands TrafficManager live car pool (0x014A4D7C: 16 -> 128).
+//  - Expands TrafficManager live car pool (0x014A4D7C: 16 -> 2048).
 //  - Ghost-Rail Active-Bubble in TrafficManager::Update (0x014A5798):
-//      * Distant visible traffic (>112m or outside closest 16/24 budget) runs with
-//        TrafficCar::SetPhysicsEnabled(car, 0) (0x0061C56C) — ZERO Bullet rigid
-//        bodies, keeping full 3D visual density at 50-60fps!
-//      * Approaching traffic (<95m) smoothly enables Bullet physics so collisions,
-//        near-misses, and takedowns feel 100% native; wrecked cars (car+0xF2 != 0)
-//        always keep physics active while tumbling.
+//      * A budgeted nearest set uses Bullet. Other cars follow their path.
+//      * Wrecked cars keep their native physics until released.
 //  - Wall-Aware Multi-Lane Spread in TrafficPath::UpdateNode (0x0061FBE8):
 //      * Probes actual left/right road wall clearances via Bullet raycasts and fans
 //        traffic smoothly across up to 5 parallel lanes so cars spread across the
@@ -8087,13 +8890,14 @@ static inline int64_t get_engine_clock_us(bool use_real_clock) {
     return obj ? *(int64_t*)((char*)obj + 0x88) : 0;
 }
 
-// TrafficCar::Render (0x0061b478, vtable 0x02794058+0xF0):
+// TrafficCar::Render (0x0061b478, primary address point 0x02794048+0x100):
 // - Tags vehicle model for FreeCam map LOD isolation.
 // - Applies 30Hz smooth shimmer (blink_fast_shimmer) to wrecked/disappearing traffic cars.
 // - Fades no-collision (Ghost-Rail) traffic cars smoothly when FreeCam is OFF.
 static void hook_TrafficCarRender(void* car) {
     if (!car) return;
-    if (a8fc::is_freecam_enabled()) {
+    a8car::tag_traffic(car);
+    if (a8fc::g_fc_in_render) {
         a8fc::mark_vehicle_model(*(void**)((char*)car + 0x2d0));
     }
     // 30Hz smooth shimmer for disappearing wrecked traffic cars (replaces vanilla 7.5Hz at 0x61b4f0)
@@ -8133,7 +8937,11 @@ static void hook_TrafficCarRender(void* car) {
             if (alpha < 0.995f) {
                 ++g_last_traf_fade_cnt;
                 void* mdl = *(void**)((char*)car + 0x2d0);
-                if (mdl) model_fade_set(mdl, alpha);
+                if (mdl) {
+                    model_fade_set(mdl, alpha);
+                    // Keep even a fade-table collision on the native path.
+                    if(a8car::collecting && a8car::trafficEnabled) a8audit::mark_traffic(nullptr,mdl);
+                }
                 uint8_t sv_extra_pass = *(uint8_t*)((char*)car + 0x2d8);
                 *(uint8_t*)((char*)car + 0x2d8) = 0; // suppress solid shadow/refl pass while fading
                 orig_TrafficCarRender(car);
@@ -8182,7 +8990,7 @@ static uint32_t hook_TrafficTooClose(void* path, void* list_node, float min_dist
             if (fabsf(nxt_d - cur_d) < 1.5f) {
                 return 0u; // break origin pile-up deadlock immediately!
             }
-            if (ecfg_snapshot().traffic_multilane) {
+            if (g_frame_ecfg.traffic_multilane) {
                 TrafNodeState* s1 = traffic_node_state((char*)list_node + 0x10, false);
                 TrafNodeState* s2 = traffic_node_state(next + 0x10, false);
                 if (s1 && s2 && fabsf(s1->lane_u - s2->lane_u) > 0.14f) {
@@ -8190,70 +8998,142 @@ static uint32_t hook_TrafficTooClose(void* path, void* list_node, float min_dist
                 }
             }
         }
-        if (g_race_cfg.traffic >= 128 && min_dist > 2.5f) {
-            min_dist = 2.5f;
+        if (g_race_cfg.traffic >= 128) {
+            return 0u; // allow full dense traffic flow without headway freeze
         }
     }
     return orig_TrafficTooClose(path, list_node, min_dist);
 }
 
-// TrafficNode::IsVisibleOrNear (0x0061d25c):
-// Vanilla hardcodes a 15px screen-radius test (~160m max) that leaves high-traffic highways sparse.
-// For high custom traffic (>= 32), pack the expanded 512-car pool densely ahead of the active camera!
+// One camera sample per native TrafficManager::Update. The visibility
+// callback at 14a583c runs once per active path node.
+struct TrafficView {
+    Vec3f pos,forward;
+    float max2;
+    bool valid,directional,free;
+};
+static TrafficView traffic_view() {
+    TrafficView v{};
+    a8fc::Vec3 fc{};
+    if(a8fc::get_freecam_pos(&fc)) {
+        v.pos={fc.x,fc.y,fc.z};
+        v.valid=v.free=true;
+    } else {
+        void* gl=*(void**)(g_base+OFF_GLOBAL_GAMELEVEL);
+        auto* cam=gl?a8audit::at<char*>(gl,0xb0):nullptr;
+        if(cam) {
+            v.pos=a8audit::at<Vec3f>(cam,0x20);
+            v.forward=a8audit::at<Vec3f>(cam,0x40);
+            v.valid=valid_pos(&v.pos);
+            v.directional=valid_pos(&v.forward) && !a8fc::is_freecam_enabled();
+        }
+    }
+    // At altitude the old 850m sphere could reject the whole road.
+    // Use a horizontal admission radius in FreeCam. Scene still culls
+    // individual models and the live budget still bounds acquisitions.
+    float r=fminf(fmaxf(float(g_frame_ecfg.far_horizon_m),350.f),4000.f);
+    v.max2=r*r;
+    return v;
+}
+struct TrafficTick {
+    void* manager;
+    TrafficView view;
+    unsigned remaining;
+    bool deferPhysics;
+};
+static thread_local TrafficTick* trafficTick;
 static uint32_t hook_TrafficNodeVis(void* payload) {
-    if (g_active_quickrace && g_race_cfg.traffic >= 32 && payload) {
-        const auto* npos = (const Vec3f*)((char*)payload + 0x10);
-        if (valid_pos(npos)) {
-            Vec3f cpos{};
-            Vec3f cfwd{0.f, 0.f, 0.f};
-            bool has_cam = false;
-            bool has_fwd = false;
-            a8fc::Vec3 fc_v{};
-            if (a8fc::get_freecam_pos(&fc_v)) {
-                cpos = {fc_v.x, fc_v.y, fc_v.z};
-                has_cam = true;
-            } else {
-                void* gl = *(void**)(g_base + OFF_GLOBAL_GAMELEVEL);
-                void* cam = gl ? *(void**)((char*)gl + 0xb0) : nullptr;
-                if (cam) {
-                    cpos = *(const Vec3f*)((char*)cam + 0x20);
-                    cfwd = *(const Vec3f*)((char*)cam + 0x40);
-                    has_cam = valid_pos(&cpos);
-                    has_fwd = valid_pos(&cfwd);
-                }
+    if(g_active_quickrace && g_race_cfg.traffic>=32 && payload && !g_in_restart) {
+        auto* p=(const Vec3f*)((char*)payload+0x10);
+        const TrafficView& v=trafficTick?trafficTick->view:traffic_view();
+        if(v.valid && valid_pos(p)) {
+            float dx=p->x-v.pos.x,dy=p->y-v.pos.y,dz=v.free?0.f:p->z-v.pos.z;
+            float d2=dx*dx+dy*dy+dz*dz;
+            if(d2>=v.max2) return 0;
+            if(v.directional && d2>150.f*150.f) {
+                float dot=dx*v.forward.x+dy*v.forward.y+dz*v.forward.z;
+                if(dot<-.25f*sqrtf(d2)) return 0;
             }
-            if (has_cam) {
-                float dx = npos->x - cpos.x;
-                float dy = npos->y - cpos.y;
-                float dz = npos->z - cpos.z;
-                float d2 = dx * dx + dy * dy + dz * dz;
-                const EngineConfig ec = ecfg_snapshot();
-                float max_r = fminf(fmaxf((float)ec.far_horizon_m, 350.0f), 850.0f);
-                if (d2 >= max_r * max_r) return 0u;
-                // Keep 150m full 360-deg bubble around camera; further out, prioritize road ahead
-                if (has_fwd && !a8fc::is_freecam_enabled() && d2 > 150.0f * 150.0f) {
-                    float dot = dx * cfwd.x + dy * cfwd.y + dz * cfwd.z;
-                    if (dot < -0.25f * sqrtf(d2)) return 0u;
-                }
-                return 1u;
-            }
+            return 1;
         }
     }
     return orig_TrafficNodeVis(payload);
 }
 
+// 14a4dac allocates 8+capacity*16 bytes of slots and reserves capacity
+// pointers in the free vector. 14a5338 constructs each 0x338-byte car
+// lazily. Check the allocator and the slot/free-vector layout as a unit.
 static bool patch_traffic_pool_size(uintptr_t base) {
-    void* site = (void*)(base + OFF_TRAFFIC_POOL_INIT_IMM);
-    if (*(uint32_t*)site != 0x321c03e1u) { // orr w1, wzr, #0x10
-        ENG_LOGW("Unexpected TrafficManager pool opcode: 0x%08x", *(uint32_t*)site);
+    auto word=[base](unsigned off){ return a8audit::at<uint32_t>((void*)base,off); };
+    if(word(OFF_TRAFFIC_POOL_INIT_IMM)!=0x321c03e1u || word(0x14a4d84)!=0x9400000au ||
+       word(0x14a4dcc)!=0xb37c7ea0u || word(0x14a4dd0)!=0xb9000276u ||
+       word(0x14a4de8)!=0x8b151008u || word(0x14a4e18)!=0x94005ebfu ||
+       word(0x14a537c)!=0xf85f8d13u || word(0x14a53d4)!=0x52806700u) {
+        ENG_LOGW("TrafficManager layout mismatch, keeping original pool");
         return false;
     }
-    return a8hook::patch_insn32(site, 0x52804001u); // mov w1, #512
+    constexpr uint32_t mov=0x52800001u|(a8car::MaxTraffic<<5);
+    static_assert(mov==0x52820001u);
+    return a8hook::patch_insn32((void*)(base+OFF_TRAFFIC_POOL_INIT_IMM),mov);
+}
+
+// TrafficPath::GenerateNodes (0x620784): `fadd s0, s10, s0` (0x1e202940).
+// When g_traf_gen_step_bits != 0 (only during hook_TrafficGenAll with multi-lane density override),
+// overrides the per-node spline step with the exact positive float bit-pattern so 5 parallel lanes
+// can pack densely without being bottlenecked by single-vehicle bus lengths (~10m).
+static uint32_t g_traf_gen_step_bits = 0u;
+static bool g_traf_gen_step_patched = false;
+static bool patch_traffic_gen_step(uintptr_t base) {
+    void* site = (void*)(base + 0x620784u);
+    if (*(uint32_t*)site != 0x1e202940u) {
+        ENG_LOGW("Unexpected TrafficGen step opcode at 0x620784: 0x%08x", *(uint32_t*)site);
+        return false;
+    }
+    uint8_t* relay = a8hook::alloc_near_relay((uintptr_t)site, 64);
+    if (!relay) return false;
+    uint8_t* p = relay;
+    a8hook::emit32(p, 0x58000150u); // +0x00: ldr  x16, #40 (+0x28)
+    a8hook::emit32(p, 0xb9400211u); // +0x04: ldr  w17, [x16]
+    a8hook::emit32(p, 0x34000071u); // +0x08: cbz  w17, +12 (+0x14)
+    a8hook::emit32(p, 0x1e270220u); // +0x0c: fmov s0, w17
+    a8hook::emit32(p, 0x14000002u); // +0x10: b    +8 (+0x18)
+    a8hook::emit32(p, 0x1e202940u); // +0x14: fadd s0, s10, s0
+    a8hook::emit_abs_jump(p, base + 0x620788u); // +0x18..+0x27
+    a8hook::emit64(p, (uint64_t)(uintptr_t)&g_traf_gen_step_bits); // +0x28..+0x2f
+    __builtin___clear_cache((char*)relay, (char*)p);
+    int64_t diff = (int64_t)(uintptr_t)relay - (int64_t)(uintptr_t)site;
+    if (diff < -(1LL << 27) || diff >= (1LL << 27)) return false;
+    uint32_t imm26 = (uint32_t)((diff / 4LL) & 0x03FFFFFFLL);
+    g_traf_gen_step_patched = a8hook::patch_insn32(site, 0x14000000u | imm26);
+    return g_traf_gen_step_patched;
+}
+
+// Only the two verified BL sites in the native acquire path. Once the
+// remaining admission budget is spent, close +47 before the next node.
+// Returning a synthetic null would instead latch +6c until out of view.
+using FnTrafficAcquire=void*(*)(void*,void*,void*,unsigned);
+using FnTrafficSpawnPhys=void(*)(void*,bool);
+static FnTrafficAcquire orig_TrafficAcquire;
+static FnTrafficSpawnPhys orig_TrafficSpawnPhys;
+static void* hook_TrafficAcquire(void* tm,void* path,void* node,unsigned flags) {
+    void* slot=orig_TrafficAcquire(tm,path,node,flags);
+    auto* t=trafficTick;
+    if(slot && t && t->manager==tm && t->remaining && !--t->remaining)
+        *((uint8_t*)tm+0x47)=1;
+    return slot;
+}
+static void hook_TrafficSpawnPhys(void* car,bool enable) {
+    // 14a5518 normally activates EVERY newly allocated car, even when
+    // far away. Finish native setup and placement (62086c) first, then
+    // attach only the closest cars in this same update, before stepping.
+    if(enable && trafficTick && trafficTick->deferPhysics && a8car::traffic_vptr(car) &&
+       !a8audit::at<uint8_t>(car,0xf2)) return;
+    orig_TrafficSpawnPhys(car,enable);
 }
 
 static void hook_TrafficUpdateNode(void* path, void* node) {
     orig_TrafficUpdateNode(path, node);
-    if (!g_active_quickrace || g_race_cfg.traffic <= 0 || g_in_restart || !path || !node || !ecfg_snapshot().traffic_multilane) return;
+    if (!g_active_quickrace || g_race_cfg.traffic <= 0 || g_in_restart || !path || !node || !g_frame_ecfg.traffic_multilane) return;
 
     auto* pos  = (Vec3f*)((char*)node + 0x10);
     auto* rear = (const Vec3f*)((char*)node + 0x34);
@@ -8301,168 +9181,160 @@ static void hook_TrafficUpdateNode(void* path, void* node) {
     pos->y += right.y * st->cur_lat;
 }
 
+// Game-thread scratch, never put a 2048-car array on the game stack.
+// Max-heap of indices: O(n log k) for k <= 256, stable on equal distance.
+static constexpr unsigned TRAF_PHYS_CAP=256;
+struct TrafCand {
+    void* car;
+    char* node;
+    float d2;
+    bool physical,selected;
+};
+static TrafCand trafCandidates[a8car::MaxTraffic];
+static void choose_traffic(TrafCand* cars,unsigned n,unsigned budget,float wake,float sleep) {
+    unsigned heap[TRAF_PHYS_CAP],size=0;
+    if(!budget || budget>TRAF_PHYS_CAP || n>a8car::MaxTraffic) return;
+    auto worse=[cars](unsigned a,unsigned b) {
+        return cars[a].d2>cars[b].d2 || (cars[a].d2==cars[b].d2 && a>b);
+    };
+    for(unsigned i=0;i<n;i++) {
+        auto& c=cars[i];
+        if(!(c.d2<(c.physical?sleep:wake))) continue;
+        if(size<budget) {
+            unsigned j=size++;
+            while(j && worse(i,heap[(j-1)/2])) {
+                heap[j]=heap[(j-1)/2];
+                j=(j-1)/2;
+            }
+            heap[j]=i;
+        } else if(worse(heap[0],i)) {
+            unsigned j=0;
+            while(2*j+1<size) {
+                unsigned child=2*j+1;
+                if(child+1<size && worse(heap[child+1],heap[child])) ++child;
+                if(!worse(heap[child],i)) break;
+                heap[j]=heap[child];
+                j=child;
+            }
+            heap[j]=i;
+        }
+    }
+    for(unsigned j=0;j<size;j++) cars[heap[j]].selected=true;
+}
+
 static void hook_TrafficUpdate(void* tm) {
-    if (!tm || !orig_TrafficUpdate) return;
-    uint32_t cap = *(uint32_t*)tm;
-    void** fbeg = *(void***)((char*)tm + 0x08);
-    void** fend = *(void***)((char*)tm + 0x10);
-    int free_cnt = (fbeg && fend >= fbeg) ? (int)(fend - fbeg) : 0;
-    int live_cnt = (int)cap - free_cnt;
-    if (live_cnt < 0) live_cnt = 0;
-
-    // Rotate m_paths (+0x28..+0x30) by 1 each tick so all lanes (both directions) get equal pool priority!
-    void** pbeg = *(void***)((char*)tm + 0x28);
-    void** pend = *(void***)((char*)tm + 0x30);
-    size_t npaths = (pbeg && pend > pbeg) ? (size_t)(pend - pbeg) : 0;
-    if (npaths > 1 && npaths <= 256) {
-        void* first = pbeg[0];
-        memmove(pbeg, pbeg + 1, (npaths - 1) * sizeof(void*));
-        pbeg[npaths - 1] = first;
+    if(!tm || !orig_TrafficUpdate) return;
+    if(!g_active_quickrace || g_race_cfg.traffic<=0 || g_in_restart || trafficTick)
+        return orig_TrafficUpdate(tm);
+    const uint64_t ts=mono_us();
+    using a8audit::at;
+    const unsigned cap=at<unsigned>(tm,0);
+    auto** fbeg=at<void**>(tm,8);
+    auto** fend=at<void**>(tm,0x10);
+    auto** pbeg=at<void**>(tm,0x28);
+    auto** pend=at<void**>(tm,0x30);
+    if(!cap || cap>a8car::MaxTraffic || !fbeg || fend<fbeg || size_t(fend-fbeg)>cap ||
+       !pbeg || pend<=pbeg || pend-pbeg>256) return orig_TrafficUpdate(tm);
+    const unsigned live=cap-unsigned(fend-fbeg);
+    const size_t npaths=pend-pbeg;
+    if(npaths>1) {
+        void* first=pbeg[0];
+        memmove(pbeg,pbeg+1,(npaths-1)*sizeof(void*));
+        pbeg[npaths-1]=first;
     }
-
-    // With Ghost-Rail Active-Bubble, distant traffic uses 0 Bullet physics.
-    // Still cap total visible traffic in 1024-2048 racer races (80 normal / 48 if frame > 23ms)
-    // to keep GPU drawcalls fast alongside 200+ visible racer cars.
-    uint8_t& block_acq = *(uint8_t*)((char*)tm + 0x47);
-    uint8_t sv_block = block_acq;
-    bool gated = false;
-    const EngineConfig ec = ecfg_snapshot();
-    if (is_large_race()) {
-        int max_live = ec.traffic_max_vis;
-        if (ec.adaptive_vis_enabled && g_ema_frame_ms > 23.0f) {
-            max_live = (max_live * 60) / 100;
-        }
-        if (live_cnt >= max_live && !block_acq) {
-            block_acq = 1;
-            gated = true;
-        }
-    }
-    // Unstick any recycled traffic nodes that reset to dist==0 so they never pile up at the origin!
-    if (g_active_quickrace && g_race_cfg.traffic > 0 && !g_in_restart && npaths > 0 && npaths <= 256) {
-        for (size_t pi = 0; pi < npaths; ++pi) {
-            char* path = (char*)pbeg[pi];
-            if (!path) continue;
-            char* head = path + 0x198;
-            char* cur  = *(char**)(path + 0x1a0);
-            int guard = 0;
-            while (cur && cur != head && guard < 4096) {
-                ++guard;
-                if (*(float*)(cur + 0x78) < 1.0f) {
-                    *((uint8_t*)cur + 0x67) = 0; // clear blocked-by-next flag at origin
-                }
-                cur = *(char**)(cur + 0x08);
-            }
-        }
-    }
+    const auto& ec=g_frame_ecfg;
+    const bool large=is_large_race();
+    const bool adaptive=large && ec.adaptive_vis_enabled && g_ema_frame_ms>23.f;
+    unsigned maxLive=unsigned(ec.traffic_max_vis);
+    unsigned maxPhys=unsigned(ec.traffic_max_phys);
+    if(adaptive) { maxLive=maxLive*60/100; maxPhys=maxPhys*62/100; }
+    if(maxLive>cap) maxLive=cap;
+    if(maxPhys>TRAF_PHYS_CAP) maxPhys=TRAF_PHYS_CAP;
+    void* focused=get_focused_racer();
+    const Vec3f* p=entity_get_pos(focused?focused:g_player_racer);
+    TrafficTick tick{tm,traffic_view(),0,false};
+    // Collision distance follows the player/focused racer even when a
+    // camera is observing from far away. Never retain an entity pointer
+    // into a callback that can reallocate scene objects.
+    Vec3f focus{};
+    if(valid_pos(p)) { focus=*p; tick.deferPhysics=true; }
+    else if(tick.view.valid) { focus=tick.view.pos; tick.deferPhysics=true; }
+    // Never mass-admit physical cars before the first valid reference.
+    if(!tick.deferPhysics) maxLive=0;
+    tick.remaining=maxLive>live?maxLive-live:0;
+    auto& block=*((uint8_t*)tm+0x47);
+    const uint8_t savedBlock=block;
+    if(!tick.remaining) block=1;
+    trafficTick=&tick;
     orig_TrafficUpdate(tm);
-    if (gated) block_acq = sv_block;
+    trafficTick=nullptr;
+    block=savedBlock;
 
-    // Ghost-Rail Active-Bubble: keep Bullet physics ONLY on closest <=16 (large) or <=24 (normal)
-    // traffic cars within ~95m of the player; demote distant cars to zero-physics Ghost-Rail!
-    int live_after = 0;
-    int phys_after = 0;
-    if (g_active_quickrace && g_race_cfg.traffic > 0 && !g_in_restart && npaths > 0 && npaths <= 256) {
-        void* focused = get_focused_racer();
-        void* ref = focused ? focused : g_player_racer;
-        Vec3f fc_tpos{};
-        a8fc::Vec3 fc_v{};
-        const Vec3f* ppos = entity_get_pos(ref);
-        if (a8fc::get_freecam_pos(&fc_v)) {
-            fc_tpos = { fc_v.x, fc_v.y, fc_v.z };
-            ppos = &fc_tpos;
-        }
-        if (valid_pos(ppos)) {
-            struct TrafCand { void* car; char* list_node; float d2; uint8_t in_bullet; };
-            TrafCand cands[512];
-            int ncand = 0;
-            int wrecked_phys = 0;
-
-            for (size_t pi = 0; pi < npaths; ++pi) {
-                char* path = (char*)pbeg[pi];
-                if (!path) continue;
-                char* head = path + 0x198;
-                char* cur  = *(char**)(path + 0x1a0);
-                int guard = 0;
-                while (cur && cur != head && guard < 4096) {
-                    ++guard;
-                    void* slot = *(void**)(cur + 0x10);
-                    if (slot) {
-                        void* car = *(void**)slot;
-                        if (car) {
-                            ++live_after;
-                            uint8_t wrecked   = *(uint8_t*)((char*)car + 0xf2);
-                            uint8_t in_bullet = *(uint8_t*)((char*)car + 0xf4);
-                            if (wrecked) {
-                                if (in_bullet) ++wrecked_phys;
-                            } else if (ncand < 512) {
-                                const auto* npos = (const Vec3f*)(cur + 0x20);
-                                float d2 = valid_pos(npos) ? distance2(*npos, *ppos) : 1e9f;
-                                cands[ncand++] = {car, cur, d2, in_bullet};
-                            }
-                        }
-                    }
-                    cur = *(char**)(cur + 0x08);
-                }
-            }
-
-            // Insertion sort closest-first (ncand <= 128, ~3us)
-            for (int i = 1; i < ncand; ++i) {
-                TrafCand key = cands[i];
-                int j = i - 1;
-                while (j >= 0 && cands[j].d2 > key.d2) {
-                    cands[j + 1] = cands[j];
-                    --j;
-                }
-                cands[j + 1] = key;
-            }
-
-            auto fn_set_phys = (void(*)(void*, bool))(g_base + OFF_TRAFFIC_CAR_SET_PHYS);
-            int base_tphys = ec.traffic_max_phys;
-            int max_phys = is_large_race()
-                ? ((ec.adaptive_vis_enabled && g_ema_frame_ms > 23.0f) ? (base_tphys * 62) / 100 : base_tphys)
-                : (base_tphys > 24 ? base_tphys : 24);
-            const float twake_m   = (float)ec.traffic_wake_dist_m;
-            const float tdemote_m = twake_m + 17.0f;
-            const float WAKE_R2   = twake_m * twake_m;
-            const float DEMOTE_R2 = tdemote_m * tdemote_m;
-
-            int used_phys = wrecked_phys;
-            for (int i = 0; i < ncand; ++i) {
-                const auto& c = cands[i];
-                bool in_range = c.in_bullet ? (c.d2 < DEMOTE_R2) : (c.d2 < WAKE_R2);
-                bool want_phys = (used_phys < max_phys) && in_range;
-                if (want_phys) {
-                    ++used_phys;
-                    if (!c.in_bullet) {
-                        fn_set_phys(c.car, true);
-                        *(uint8_t*)(c.list_node + 0x40) = 1; // push exact pos/rot into Bullet immediately
-                    }
-                } else {
-                    if (c.in_bullet) {
-                        fn_set_phys(c.car, false);
-                    }
-                }
-            }
-            phys_after = used_phys;
+    unsigned ncand=0,phys=0;
+    // Merge the origin-unblock sweep with the post-acquisition walk.
+    // UpdateNode reads +57 on the next path step (list node +67).
+    pbeg=at<void**>(tm,0x28);
+    pend=at<void**>(tm,0x30);
+    if(pbeg && pend>pbeg && pend-pbeg<=256) for(auto** it=pbeg;it<pend;it++) {
+        char* path=(char*)*it;
+        if(!path) continue;
+        char* head=path+0x198;
+        unsigned guard=0;
+        for(char* cur=at<char*>(path,0x1a0);cur && cur!=head && guard++<TRAF_NODE_CAP;
+            cur=at<char*>(cur,8)) {
+            if(at<float>(cur,0x78)<1.f) cur[0x67]=0;
+            void* slot=at<void*>(cur,0x10);
+            void* car=slot?at<void*>(slot,0):nullptr;
+            if(!a8car::traffic_vptr(car)) continue;
+            bool active=at<uint8_t>(car,0xf4)!=0;
+            if(!tick.deferPhysics || at<uint8_t>(car,0xf2)) { phys+=active; continue; }
+            if(ncand>=cap) continue;
+            auto pos=at<Vec3f>(cur,0x20);
+            trafCandidates[ncand++]={car,cur,valid_pos(&pos)?distance2(pos,focus):1e30f,active,false};
         }
     }
-
-    g_last_traf_live = live_after ? live_after : live_cnt;
-    g_last_traf_phys = phys_after;
-    g_last_traf_cap  = (int)cap;
-
-    // Periodic telemetry in non-large races (e.g. RACERS=1 solo traffic testing)
-    if (!is_large_race() && g_active_quickrace && g_race_cfg.traffic > 0) {
+    const float wake=float(ec.traffic_wake_dist_m),sleep=wake+17.f;
+    choose_traffic(trafCandidates,ncand,maxPhys>phys?maxPhys-phys:0,wake*wake,sleep*sleep);
+    auto setPhys=(FnTrafficSpawnPhys)(g_base+OFF_TRAFFIC_CAR_SET_PHYS);
+    // Release before waking replacements. Wrecks retain native ownership.
+    for(unsigned i=0;i<ncand;i++) {
+        auto& c=trafCandidates[i];
+        if(c.physical && !c.selected) setPhys(c.car,false);
+    }
+    for(unsigned i=0;i<ncand;i++) {
+        auto& c=trafCandidates[i];
+        if(!c.selected) continue;
+        if(!c.physical) { setPhys(c.car,true); c.node[0x40]=1; }
+        phys+=at<uint8_t>(c.car,0xf4)!=0;
+    }
+    fbeg=at<void**>(tm,8);
+    fend=at<void**>(tm,0x10);
+    g_last_traf_live=fbeg && fend>=fbeg && size_t(fend-fbeg)<=cap ? cap-unsigned(fend-fbeg) : live;
+    g_last_traf_phys=int(phys);
+    g_last_traf_cap=int(cap);
+    g_traffic_update_us+=mono_us()-ts;
+    ++g_traffic_updates;
+    const uint64_t now=ts/1000;
+    if(!g_traffic_report_ms || now-g_traffic_report_ms>=3000) {
+        auto& tr=a8car::trafficTrace;
+        ENG_DIAG("TrafficGate hook=%d quick=%d target=%d go=%d sp=%d gpu=%d pipeline=%d nodeOp=%d render(calls/idle/off/finished/vptr/noModel)=%u/%u/%u/%u/%u/%u budget=%u/%u",
+            g_traffic_hooked,g_active_quickrace,g_race_cfg.traffic,g_traffic_started,
+            a8cheat::is_singleplayer_allowed(),ec.gpu_instancing,a8car::enabled,
+            at<unsigned>((void*)g_base,0x1bbc5fc)==0xd10183ffu,
+            tr.calls,tr.idle,tr.disabled,tr.finished,tr.wrongVT,tr.noModel,maxLive,maxPhys);
+        tr={};
+        g_traffic_report_ms=now;
+    }
+    if(!large) {
         ++g_traf_tele_frames;
-        uint64_t now = mono_ms();
-        if (!g_traf_tele_ms) {
-            g_traf_tele_ms = now;
-        } else if (now - g_traf_tele_ms >= 3000ULL) {
-            float fps = (float)g_traf_tele_frames * 1000.0f / (float)(now - g_traf_tele_ms);
-            ENG_DIAG("TrafficPerf: fps=%.1f traf=%d(phys=%d)/%d probes(push=%u pop=%u)",
-                     fps, g_last_traf_live, g_last_traf_phys, g_last_traf_cap, g_traf_push, g_traf_pop);
-            g_traf_tele_ms = now;
-            g_traf_tele_frames = 0;
+        if(!g_traf_tele_ms) g_traf_tele_ms=now;
+        else if(now-g_traf_tele_ms>=3000) {
+            ENG_DIAG("TrafficPerf: simHz=%.1f traf=%d(phys=%d)/%d probes(push=%u pop=%u) updateMs=%.3f rss=%dMB",
+                g_traf_tele_frames*1000./(now-g_traf_tele_ms),g_last_traf_live,g_last_traf_phys,g_last_traf_cap,
+                g_traf_push,g_traf_pop,g_traffic_update_us*.001/g_traffic_updates,read_rss_mb());
+            g_traf_tele_ms=now;
+            g_traf_tele_frames=g_traffic_updates=0;
+            g_traffic_update_us=0;
         }
     }
 }
@@ -8500,14 +9372,32 @@ static void hook_TrafficGenAll(void* tm) {
         return;
     }
 
-    float desired_step = (float)(total_len / (double)g_race_cfg.traffic);
-    // With 5-lane lateral spread, consecutive nodes occupy different lanes, allowing dense
-    // highway flow (1.0-10m spline gap => 29-74m per-lane spacing); cap total nodes <= 4096.
-    float min_gap = (g_race_cfg.traffic >= 512) ? 1.0f : (g_race_cfg.traffic >= 128 ? 3.0f : 8.0f);
-    float cap_gap = (float)(total_len / 4096.0) - 4.8f;
+    const EngineConfig ec_gen = ecfg_snapshot();
+    const int density_pct = ec_gen.traffic_density_pct;
+    const bool multilane  = (ec_gen.traffic_multilane != 0);
+    const double eff_target = fmax((double)g_race_cfg.traffic * (double)density_pct / 100.0, 1.0);
+    float desired_step = (float)(total_len / eff_target);
+
+    // Default (100% density and traffic <= 2048) preserves the current organic spacing feel.
+    // Higher/lower density or >2048 traffic with 5-lane spread uses exact spline step override
+    // (guarded >= 1.8m and <= 12000 total nodes within TRAF_NODE_CAP=16384) so 5 lanes pack tightly
+    // while keeping >= 9m per-lane spacing. Single-lane keeps vanilla (car_length + gap >= 0).
+    float min_gap = 0.0f;
+    float cap_gap = (float)(total_len / 12000.0) - 4.8f;
     if (cap_gap > min_gap) min_gap = cap_gap;
     float target_gap = desired_step - 4.8f;
     if (target_gap < min_gap) target_gap = min_gap;
+
+    float fixed_step = 0.0f;
+    if (g_traf_gen_step_patched && multilane && (density_pct != 100 || g_race_cfg.traffic > 2048)) {
+        float min_step = fmaxf(1.8f, (float)(total_len / 12000.0));
+        fixed_step = fmaxf(desired_step, min_step);
+        uint32_t bits = 0u;
+        memcpy(&bits, &fixed_step, sizeof(bits));
+        g_traf_gen_step_bits = bits;
+    } else {
+        g_traf_gen_step_bits = 0u;
+    }
 
     float saved_scale = *(float*)((char*)tm + 0x40);
     *(float*)((char*)tm + 0x40) = 1.0f;
@@ -8517,6 +9407,7 @@ static void hook_TrafficGenAll(void* tm) {
     }
 
     orig_TrafficGenAll(tm);
+    g_traf_gen_step_bits = 0u;
 
     *(float*)((char*)tm + 0x40) = saved_scale;
     reset_traffic_state();
@@ -8531,14 +9422,15 @@ static void hook_TrafficGenAll(void* tm) {
         char* head = path + 0x198;
         char* cur  = *(char**)(path + 0x1a0);
         int guard = 0;
-        while (cur && cur != head && guard < 4096) {
+        while (cur && cur != head && guard < (int)TRAF_NODE_CAP) {
             ++guard;
             traffic_node_state(cur + 0x10, true);
             cur = *(char**)(cur + 0x08);
         }
     }
-    ENG_DIAG("TrafficGen target=%d paths=%zu totalLen=%.0fm step=%.2fm gap=%.2fm nodes=%zu pool=512",
-             g_race_cfg.traffic, npaths, total_len, desired_step, target_gap, total_nodes);
+    ENG_DIAG("TrafficGen target=%d dens=%d%% paths=%zu totalLen=%.0fm step=%.2fm fixed=%.2fm gap=%.2fm nodes=%zu pool=%u lanes=%u",
+             g_race_cfg.traffic, density_pct, npaths, total_len, desired_step, fixed_step, target_gap, total_nodes,
+             *(uint32_t*)tm, g_traf_node_seq);
 }
 
 // ============================================================================
@@ -8723,25 +9615,31 @@ static EngineHookStatus install_all(uintptr_t base) {
                                         (void*)hook_LapCheck, (void**)&orig_LapCheck);
     bool gm2e8Ok = a8hook::install_hook((void*)(base + OFF_GAMEMODE_SLOT_2E8),
                                         (void*)hook_GmSlot2e8, (void**)&orig_GmSlot2e8);
+    bool gmHead  = (*(uint32_t*)(base + OFF_GM_LOOP_AI_HEAD) == 0xf9400337u) &&
+        a8hook::install_mid(base + OFF_GM_LOOP_AI_HEAD, a8_gm_head, a8_gm_head_end,
+                            (uintptr_t)gm_loop_head_decide, 0);
     bool gmTail  = (*(uint32_t*)(base + OFF_GM_LOOP_AI_TAIL) == 0xf9400268u) &&
         a8hook::install_mid(base + OFF_GM_LOOP_AI_TAIL, a8_gm_tail, a8_gm_tail_end,
                             (uintptr_t)gm_ai_tail_decide, 0);
-    ENG_LOGI("Route1 gmTail=%d", (int)gmTail);
+    ENG_LOGI("Route1 gmHead=%d gmTail=%d", (int)gmHead, (int)gmTail);
+    const uint32_t rankSite[]={0xf9400268,0xaa1303e0,0xf9404108,0xd63f0100};
+    bool rankFast=memcmp((void*)(base+0xa67974),rankSite,sizeof(rankSite))==0 &&
+        *(uint32_t*)(base+0xa67814)==0xb9401008u &&
+        *(uint32_t*)(base+0xa5d0ec)==0x91054000u &&
+        a8hook::install_short_call((void*)(base+0xa67980),(void*)focus_rank_relay);
+    ENG_LOGI("GMR focus rank fast=%d",(int)rankFast);
     bool gmrUpd  = a8hook::install_hook((void*)(base + OFF_GMR_UPDATE),
                                         (void*)hook_GmrUpdate, (void**)&orig_GmrUpdate);
     bool gmrCnt  = a8hook::install_hook((void*)(base + OFF_GMR_COUNT_ACTIVE),
                                         (void*)hook_GmrCountActive, (void**)&orig_GmrCountActive);
-    void* real_glss = dlsym(RTLD_DEFAULT, "glShaderSource");
-    if (!real_glss) {
-        void* gles = dlopen("libGLESv2.so", RTLD_NOLOAD | RTLD_LAZY);
-        if (gles) real_glss = dlsym(gles, "glShaderSource");
-    }
-    if (real_glss) orig_glShaderSource = (FnGlShaderSource)real_glss;
-    else           orig_glShaderSource = *(FnGlShaderSource*)(base + OFF_GOT_GL_SHADER_SOURCE);
-    void* prev_glss = nullptr;
-    bool glssOk = orig_glShaderSource &&
-        a8hook::patch_vtable_slot(base + OFF_GOT_GL_SHADER_SOURCE, 0,
-                                  (void*)hook_glShaderSource, &prev_glss);
+
+    // Only the game's import. a8car resolves the GLES entry directly.
+    auto imported=*(FnGlShaderSource*)(base+OFF_GOT_GL_SHADER_SOURCE);
+    if(imported!=hook_glShaderSource) orig_glShaderSource=imported;
+    void* prevSource=nullptr;
+    bool mapHook=orig_glShaderSource && (imported==hook_glShaderSource ||
+        a8hook::patch_vtable_slot(base+OFF_GOT_GL_SHADER_SOURCE,0,(void*)hook_glShaderSource,&prevSource));
+    ENG_DIAG("MinimapShader: map-only import=%d",mapHook);
     bool miniCam = *(uint32_t*)(base + OFF_MINIMAP_UPDATE_CAM_CALL) == 0x97ff5563u &&
         a8hook::install_short_call((void*)(base + OFF_MINIMAP_UPDATE_CAM_CALL),
                                    (void*)hook_MinimapUpdateCam, (void**)&orig_MinimapUpdateCam);
@@ -8750,11 +9648,42 @@ static EngineHookStatus install_all(uintptr_t base) {
     bool hudItOk = *(uint32_t*)(base + OFF_GMR_HUDITEMS_CALL) == 0x9400029bu &&
         a8hook::install_short_call((void*)(base + OFF_GMR_HUDITEMS_CALL),
                                    (void*)hook_UpdateFlyingHudItems, (void**)&orig_UpdateFlyingHudItems);
+    if (hudItOk && st.hudText && a8hud::orig_UpdateHudVis &&
+        *(uint32_t*)(base+0xa68d34)==0x97e72c7eu &&
+        *(uint32_t*)(base+0x433f38)==0xa9007c1fu) {
+        a8hud::pause_flying = []() -> bool {
+            return !g_in_restart && g_race_started && is_large_race() &&
+                   (a8fc::is_freecam_enabled() || g_frame_ecfg.hide_game_hud);
+        };
+    }
     bool tpUpdOk = *(uint32_t*)(base + OFF_TRACKPOS_UPDATE_CALL) == 0x942ae47bu &&
         a8hook::install_short_call((void*)(base + OFF_TRACKPOS_UPDATE_CALL),
                                    (void*)hook_TrackPosUpdate, (void**)&orig_TrackPosUpdate);
+    bool tpWwOk  = (*(uint32_t*)(base + OFF_TRACKPOS_WW_CALL) == 0x9400002du) &&
+        a8hook::install_short_call((void*)(base + OFF_TRACKPOS_WW_CALL),
+                                   (void*)hook_TrackPosWrongWay, (void**)&orig_TrackPosWrongWay);
+    bool tpSrtOk=false, tpRank=false;
+    if (*(uint32_t*)(base+OFF_TRACKPOS_SORT_CALL)==0x94005655u) {
+        orig_TrackPosSort=(FnTrackPosSort)(base+0x14b9bdc);
+        tpRank=tpUpdOk && *(uint32_t*)(base+0x14a428c)==0xa9422668u &&
+            *(uint32_t*)(base+0x14a42b4)==0xf940050bu &&
+            *(uint32_t*)(base+0x14a42fc)==0xb9002d8du &&
+            *(uint32_t*)(base+0x14a41ac)==0xa9447bf3u &&
+            a8hook::install_mid(base+OFF_TRACKPOS_SORT_CALL,a8_tp_sort,a8_tp_sort_end,
+                                (uintptr_t)track_sort_resume,0);
+        tpSrtOk=tpRank || a8hook::install_short_call((void*)(base+OFF_TRACKPOS_SORT_CALL),
+                                    (void*)hook_TrackPosSort,(void**)&orig_TrackPosSort);
+    }
     bool tpSegOk = a8hook::install_hook((void*)(base + OFF_TRACKPOS_UPDATE_SEG),
                                         (void*)hook_TrackPosUpdateSeg, (void**)&orig_TrackPosUpdateSeg);
+    const uint32_t tpHead[]={0xf9400280,0xf9400008,0xf9426d08,0xd63f0100,0x37000120};
+    bool tpCheck=tpRank && tpWwOk && tpSegOk &&
+        memcmp((void*)(base+0x14a4234),tpHead,sizeof(tpHead))==0 &&
+        *(uint32_t*)(base+0x14a4264)==0x9400005bu &&
+        a8audit::at<uint64_t>((void*)base,0x14df3a4)==0xd65f03c0394a4c00ULL &&
+        a8hook::install_short_call((void*)(base+0x14a4240),(void*)tp_check_relay);
+    ENG_LOGI("TrackPos fast hooks ww=%d sort=%d seg=%d check=%d rank=%d",
+             (int)tpWwOk,(int)tpSrtOk,(int)tpSegOk,(int)tpCheck,(int)tpRank);
     bool pCtrlOk = a8hook::install_hook((void*)(base + OFF_GAMEMODE_PLAYER_CTRL),
                                         (void*)hook_GmPlayerCtrl, (void**)&orig_GmPlayerCtrl);
     bool rivalOk = a8hook::install_hook((void*)(base + OFF_GAMEMODE_RIVAL_FLAG),
@@ -8763,8 +9692,8 @@ static EngineHookStatus install_all(uintptr_t base) {
                                         (void*)hook_GmObjectives, (void**)&orig_GmObjectives);
     bool missOk  = a8hook::install_hook((void*)(base + OFF_GAMEMODE_MISSIONS),
                                         (void*)hook_GmMissions, (void**)&orig_GmMissions);
-    ENG_LOGI("GameMode/GMR/TrackPos hooks 2e8=%d gmr=%d cnt=%d mini=%d/%d/sh=%d hudIt=%d tp=%d/%d pCtrl=%d rival=%d obj=%d miss=%d",
-             (int)gm2e8Ok, (int)gmrUpd, (int)gmrCnt, (int)miniCam, (int)miniDot, (int)glssOk, (int)hudItOk, (int)tpUpdOk, (int)tpSegOk,
+    ENG_LOGI("GameMode/GMR/TrackPos hooks 2e8=%d gmr=%d cnt=%d mini=%d/%d hudIt=%d tp=%d/%d pCtrl=%d rival=%d obj=%d miss=%d",
+             (int)gm2e8Ok, (int)gmrUpd, (int)gmrCnt, (int)miniCam, (int)miniDot, (int)hudItOk, (int)tpUpdOk, (int)tpSegOk,
              (int)pCtrlOk, (int)rivalOk, (int)objOk, (int)missOk);
     st.guard = a8hook::install_hook((void*)(base + OFF_REMOVE_CTRL),
                                     (void*)hook_RemoveInteractionRacer, (void**)&orig_RemoveInteractionRacer);
@@ -8829,6 +9758,7 @@ static EngineHookStatus install_all(uintptr_t base) {
         { 0x01bb68e4, 0xb900294bu }, // Scene::ScreenSizeCull
         { 0x01bb6924, 0xb9001d09u }, // Scene::ScreenSizeCull (culled cnt)
         { 0x01bb6814, 0xb9002909u }, // Scene::OccluderCull
+        { 0x01bc4ae0, 0xb9000509u }, // same 0x28c2b98 stats block +4
     };
     int nops_ok = 0;
     for (const auto& ns : kPerfCounterNops) {
@@ -8837,8 +9767,9 @@ static EngineHookStatus install_all(uintptr_t base) {
             ++nops_ok;
         }
     }
-    ENG_LOGI("MT hooks rpBeg=%d rpCul=%d fqSrt=%d perfNops=%d/8", (int)rpBeg, (int)rpCul, (int)fqSrt, nops_ok);
-    bool rFlsh = a8hook::patch_vtable_slot(base + OFF_RENDERER_VT, 0x158,
+    ENG_LOGI("MT hooks rpBeg=%d rpCul=%d fqSrt=%d perfNops=%d/9", (int)rpBeg, (int)rpCul, (int)fqSrt, nops_ok);
+    bool rFlsh = *(uintptr_t*)(base+OFF_RENDERER_VT+0x158)==base+0x1c007ac &&
+        a8hook::patch_vtable_slot(base + OFF_RENDERER_VT, 0x158,
                                            (void*)hook_RendererFlush, (void**)&orig_RendererFlush);
     bool rSubm = (*(uintptr_t*)(base + OFF_RENDERER_VT + 0x150) == base + 0x1c00f9c) &&
         a8hook::patch_vtable_slot(base + OFF_RENDERER_VT, 0x150,
@@ -8850,6 +9781,8 @@ static EngineHookStatus install_all(uintptr_t base) {
     bool dMesh = *(uint32_t*)(base + OFF_DRAW_ITEM_DRAW_CALL) == 0x9400088au &&
         a8hook::install_short_call((void*)(base + OFF_DRAW_ITEM_DRAW_CALL),
                                    (void*)hook_DrawRenderItem_DrawMesh, (void**)&orig_DrawMesh);
+    install_update_probes(base);
+
     ENG_LOGI("GameLevel hooks glUpd=%d(%d/%d/%d/%d/%d) glRend=%d(rp=%d fq=%d) fade(sm=%d mr=%d di=%d dm=%d) road=%d para=%d",
              glUpd, uVis, uF8, uE0, uFx, uPost, glRend, (int)rPass, (int)rFlsh,
              (int)rSubm, (int)mRend, (int)dItem, (int)dMesh, road, para);
@@ -8862,6 +9795,9 @@ static EngineHookStatus install_all(uintptr_t base) {
                                         (void*)hook_CarVisUpdateLod, (void**)&orig_CarVisUpdateLod);
     st.carXform  = a8hook::install_hook((void*)(base + OFF_CAR_VIS_UPDATE_XFORM),
                                         (void*)hook_CarVisXform, (void**)&orig_CarVisXform);
+    a8car::install(base,rPass && rFlsh && rSubm && mRend && dItem && dMesh &&
+        st.carRender && carLight && st.carLod && st.carXform, rFlsh,
+        InstancedCarRenderer::replay_native);
     bool bikeUpd  = a8hook::patch_vtable_slot(base + OFF_BIKE_VT, 0x50,
                                               (void*)hook_BikeVisUpdate, (void**)&orig_BikeVisUpdate);
     bool bikePost = a8hook::patch_vtable_slot(base + OFF_BIKE_VT, 0x58,
@@ -8925,7 +9861,8 @@ static EngineHookStatus install_all(uintptr_t base) {
                                           (void*)hook_EliminateRacer, (void**)&orig_EliminateRacer);
     ENG_LOGI("Elimination ghost-wreck fix elimRacer=%d", (int)elimRacer);
     ENG_LOGI("AiNamePool auto-refill hook aiProfile=%d", (int)aiProfile);
-    bool tPool   = patch_traffic_pool_size(base);
+    // Expand only after checking both native call sites, the Bullet pool
+    // and the manager update hook. A mismatch keeps the original capacity.
     bool tGen    = *(uint32_t*)(base + OFF_TRAFFIC_GEN_CALL) == 0x9426a009u &&
         a8hook::install_short_call((void*)(base + OFF_TRAFFIC_GEN_CALL),
                                    (void*)hook_TrafficGenAll, (void**)&orig_TrafficGenAll);
@@ -8933,9 +9870,23 @@ static EngineHookStatus install_all(uintptr_t base) {
                                         (void*)hook_TrafficUpdate, (void**)&orig_TrafficUpdate);
     bool tNode   = a8hook::install_hook((void*)(base + OFF_TRAFFIC_UPDATE_NODE),
                                         (void*)hook_TrafficUpdateNode, (void**)&orig_TrafficUpdateNode);
-    bool tRend   = (*(uintptr_t*)(base + OFF_TRAFFIC_CAR_VT + 0xf0) == base + OFF_TRAFFIC_CAR_RENDER) &&
-        a8hook::patch_vtable_slot(base + OFF_TRAFFIC_CAR_VT, 0xf0,
-                                  (void*)hook_TrafficCarRender, (void**)&orig_TrafficCarRender);
+    constexpr auto tSlot=a8car::TrafficRenderSlot;
+    auto tWord=[base](unsigned off){ return a8audit::at<unsigned>((void*)base,off); };
+    bool tRend   = tWord(0x6188bc)==0x91004109u && tWord(0x6188c0)==0xf9000269u &&
+        tWord(0x620054)==0xf9408108u && tWord(0x61b524)==0xf9416a61u &&
+        *(uintptr_t*)(base+OFF_TRAFFIC_CAR_VT+tSlot)==base+OFF_TRAFFIC_CAR_RENDER &&
+        a8hook::patch_vtable_slot(base+OFF_TRAFFIC_CAR_VT,tSlot,
+                                  (void*)hook_TrafficCarRender,(void**)&orig_TrafficCarRender) &&
+        *(uintptr_t*)(base+OFF_TRAFFIC_CAR_VT+tSlot)==uintptr_t(hook_TrafficCarRender);
+    g_traffic_hooked=tRend;
+    bool tAcquire=tUpd && tWord(0x14a5964)==0x39411e69u && tWord(0x14a58f8)==0x97fffe90u &&
+        a8hook::install_short_call((void*)(base+0x14a58f8),(void*)hook_TrafficAcquire,
+                                   (void**)&orig_TrafficAcquire);
+    bool tPhys=tAcquire && tWord(0x14a550c)==0x320003e1u && tWord(0x14a5518)==0x97c5dc15u &&
+        tWord(0x61c56c)==0x36000041u && tWord(0x61c570)==0x17fffcc3u &&
+        tWord(0x61c574)==0x17fffc2eu &&
+        a8hook::install_short_call((void*)(base+0x14a5518),(void*)hook_TrafficSpawnPhys,
+                                   (void**)&orig_TrafficSpawnPhys);
     bool tClose  = (*(uint32_t*)(base + OFF_TRAFFIC_TOO_CLOSE_CALL) == 0x9400005cu) &&
         a8hook::install_short_call((void*)(base + OFF_TRAFFIC_TOO_CLOSE_CALL),
                                    (void*)hook_TrafficTooClose, (void**)&orig_TrafficTooClose);
@@ -8944,8 +9895,12 @@ static EngineHookStatus install_all(uintptr_t base) {
     bool obsRend = (*(uintptr_t*)(base + OFF_OBSTACLE_RENDER_VSLOT) == base + OFF_OBSTACLE_RENDER_FN) &&
         a8hook::patch_vtable_slot(base + OFF_OBSTACLE_RENDER_VSLOT, 0,
                                   (void*)hook_ObstacleRender, (void**)&orig_ObstacleRender);
-    ENG_LOGI("Traffic/Obstacle extra hooks tooClose=%d nodeVis=%d obsRend=%d", (int)tClose, (int)tVis, (int)obsRend);
-    st.traffic   = tPool && tGen && tUpd && tNode;
+    bool tStep = patch_traffic_gen_step(base);
+    bool tPool=st.pool && tPhys && tGen && tNode && tVis && tClose && tRend && patch_traffic_pool_size(base);
+    ENG_LOGI("TrafficGen fixed-step relay tStep=%d", (int)tStep);
+    ENG_LOGI("Traffic hooks pool2048=%d acquire=%d spawnPhys=%d render=%d tooClose=%d nodeVis=%d obsRend=%d",
+             tPool,tAcquire,tPhys,tRend,tClose,tVis,obsRend);
+    st.traffic=tPool;
     st.hudFix    = a8hook::install_hook((void*)(base + OFF_INGAME_HUD_UPDATE),
                                         (void*)hook_InGameHUDUpdate, (void**)&orig_InGameHUDUpdate);
     st.blinkCap  = a8hook::install_short_replace((void*)(base + OFF_CAR_VIS_SHOULD_BLINK),

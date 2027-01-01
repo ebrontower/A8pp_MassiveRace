@@ -18,7 +18,10 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.SpannableString;
+import android.text.Spanned;
 import android.text.TextWatcher;
+import android.text.style.ForegroundColorSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -30,6 +33,7 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.CompoundButton;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -38,6 +42,8 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONObject;
+
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.util.ArrayList;
@@ -45,6 +51,8 @@ import java.util.List;
 import java.util.Locale;
 
 public final class MainActivity extends Activity {
+
+    public static final String EXTRA_AUTO_RESTART_GAME = "a8pp_auto_restart_game";
 
     // Carbon & Nitro Cyan palette
     private static final int COL_BG          = 0xFF0B0F17;
@@ -62,6 +70,22 @@ public final class MainActivity extends Activity {
     private static final int COL_TEXT_PRI    = 0xFFF1F5F9;
     private static final int COL_TEXT_SEC    = 0xFF8FA3BF;
     private static final int COL_TEXT_DIM    = 0xFF5D718E;
+    private static final int COL_PURPLE      = 0xFFA855F7;
+
+    private static final int TAB_PRESETS     = -1;
+    private static final int TAB_RACE        = -2;
+    private static final int[] TAB_ORDER     = new int[] {
+        TAB_PRESETS,
+        TAB_RACE,
+        EngineConfigSchema.CAT_UTILITY,
+        EngineConfigSchema.CAT_CHEAT,
+        EngineConfigSchema.CAT_RENDER,
+        EngineConfigSchema.CAT_PHYSICS,
+        EngineConfigSchema.CAT_QUALITY,
+        EngineConfigSchema.CAT_HUD,
+        EngineConfigSchema.CAT_TRAFFIC,
+        EngineConfigSchema.CAT_ADVANCED
+    };
 
     private final Handler mMainHandler = new Handler(Looper.getMainLooper());
     private SharedPreferences mPrefs;
@@ -112,9 +136,18 @@ public final class MainActivity extends Activity {
     private TextView mPresetActiveSub;
     private LinearLayout mUserPresetsRow;
     private TextView mUndoBanner;
-    private ScrollView mMainScroll;
+    private View mTabBarContainer;
+    private HorizontalScrollView mTabScroll;
+    private LinearLayout mTabRow;
+    private final List<TextView> mTabViews = new ArrayList<>();
+    private SwipeTabPager mPager;
+    private int mCurrentTab = 0;
+    private ScrollView mSearchScroll;
+    private LinearLayout mSearchResultsContainer;
+    private TextView mSearchClearBtn;
     private EditText mSearchBox;
     private String mSearchQuery = "";
+    private boolean mInSearchMode = false;
     private Button mBtnLaunch;
     private Button mBtnSave;
     private TextView mBtnTimeFreeze;
@@ -255,16 +288,46 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private static final class RestoreScrollTask implements Runnable {
-        private final ScrollView sv;
-        private final int scrollY;
-        RestoreScrollTask(ScrollView sv, int scrollY) {
-            this.sv = sv;
-            this.scrollY = scrollY;
+    private static final class TabClickListener implements View.OnClickListener {
+        private final MainActivity act;
+        private final int tabIdx;
+        TabClickListener(MainActivity act, int tabIdx) {
+            this.act = act;
+            this.tabIdx = tabIdx;
         }
-        @Override
-        public void run() {
-            if (sv != null) sv.scrollTo(0, scrollY);
+        @Override public void onClick(View v) {
+            act.selectTab(tabIdx, true);
+        }
+    }
+
+    private static final class PagerSelectedListener implements SwipeTabPager.PageChangeListener {
+        private final MainActivity act;
+        PagerSelectedListener(MainActivity act) { this.act = act; }
+        @Override public void onPageSelected(int index) {
+            act.onPagerPageSelected(index);
+        }
+    }
+
+    private static final class CenterTabTask implements Runnable {
+        private final HorizontalScrollView hsv;
+        private final View tabView;
+        CenterTabTask(HorizontalScrollView hsv, View tabView) {
+            this.hsv = hsv;
+            this.tabView = tabView;
+        }
+        @Override public void run() {
+            if (hsv == null || tabView == null) return;
+            int target = tabView.getLeft() - (hsv.getWidth() - tabView.getWidth()) / 2;
+            if (target < 0) target = 0;
+            hsv.smoothScrollTo(target, 0);
+        }
+    }
+
+    private static final class SearchClearClick implements View.OnClickListener {
+        private final MainActivity act;
+        SearchClearClick(MainActivity act) { this.act = act; }
+        @Override public void onClick(View v) {
+            if (act.mSearchBox != null) act.mSearchBox.setText("");
         }
     }
 
@@ -356,7 +419,7 @@ public final class MainActivity extends Activity {
             if (copySource == null && builtinSource == null) {
                 act.setActivePresetId(created.id);
             }
-            UserPresetStore.saveAll(act.mPrefs, act.mUserPresets);
+            act.saveUserPresetsToPrefs();
             act.rebuildUserPresetChips();
             act.refreshManageDialogIfShowing();
             act.sendGameBroadcast(EngineConfigSchema.ACTION_LIVE_SYNC, null, false);
@@ -384,7 +447,7 @@ public final class MainActivity extends Activity {
             if (p != null) {
                 p.name = name;
                 p.updatedAt = System.currentTimeMillis();
-                UserPresetStore.saveAll(act.mPrefs, act.mUserPresets);
+                act.saveUserPresetsToPrefs();
                 act.rebuildUserPresetChips();
                 act.refreshManageDialogIfShowing();
                 act.sendGameBroadcast(EngineConfigSchema.ACTION_LIVE_SYNC, null, false);
@@ -685,30 +748,53 @@ public final class MainActivity extends Activity {
             final boolean rootOk = act.runSuCommand("id") == 0;
             act.mHasRoot = rootOk;
             act.mRootChecked = true;
+            boolean presetsImported = false;
             if (rootOk) {
                 act.readGameRaceCfgViaRoot();
+                presetsImported = act.importOverlayPresetsViaRootIfNewer();
             }
-            act.mMainHandler.post(new ProbeEnvResult(act, rootOk));
+            act.mMainHandler.post(new ProbeEnvResult(act, rootOk, presetsImported));
         }
     }
 
     private static final class ProbeEnvResult implements Runnable {
         private final MainActivity act;
         private final boolean rootOk;
-        ProbeEnvResult(MainActivity act, boolean rootOk) {
+        private final boolean presetsImported;
+        ProbeEnvResult(MainActivity act, boolean rootOk, boolean presetsImported) {
             this.act = act;
             this.rootOk = rootOk;
+            this.presetsImported = presetsImported;
         }
         @Override
         public void run() {
             act.updateRootBadgeUi(rootOk);
-            act.refreshAllRaceViews();
+            if (presetsImported) {
+                act.reloadFromPrefsAndRefreshUi();
+            } else {
+                act.refreshAllRaceViews();
+            }
+        }
+    }
+
+    private static final class ResumeOverlayPresetSyncTask implements Runnable {
+        private final MainActivity act;
+        ResumeOverlayPresetSyncTask(MainActivity act) { this.act = act; }
+        @Override
+        public void run() {
+            if (act.importOverlayPresetsViaRootIfNewer()) {
+                act.mMainHandler.post(new BridgeSyncListener(act));
+            }
         }
     }
 
     private static final class SaveSyncTask implements Runnable {
         private final MainActivity act;
-        SaveSyncTask(MainActivity act) { this.act = act; }
+        private final String updatedPresetName;
+        SaveSyncTask(MainActivity act, String updatedPresetName) {
+            this.act = act;
+            this.updatedPresetName = updatedPresetName;
+        }
         @Override
         public void run() {
             if (!act.mRootChecked) {
@@ -716,21 +802,43 @@ public final class MainActivity extends Activity {
                 act.mRootChecked = true;
             }
             act.syncFilesViaRootIfAvailable();
-            act.mMainHandler.post(new SaveSyncResult(act));
+            act.mMainHandler.post(new SaveSyncResult(act, updatedPresetName));
         }
     }
 
     private static final class SaveSyncResult implements Runnable {
         private final MainActivity act;
-        SaveSyncResult(MainActivity act) { this.act = act; }
+        private final String updatedPresetName;
+        SaveSyncResult(MainActivity act, String updatedPresetName) {
+            this.act = act;
+            this.updatedPresetName = updatedPresetName;
+        }
         @Override
         public void run() {
-            String msg = act.mWorldReadableOk
-                ? act.tr("配置已保存（返回游戏或重启即刻生效）", "Settings saved (active on return or restart)")
-                : (act.mHasRoot
-                    ? act.tr("配置已通过 Root 同步到游戏目录", "Settings synced to game folder via Root")
-                    : act.tr("已保存到本地（请在 LSPosed 启用本模块）", "Saved locally (enable this module in LSPosed)"));
+            String msg;
+            if (updatedPresetName != null && !updatedPresetName.isEmpty()) {
+                msg = act.tr(
+                    "配置已保存，并已更新当前预设「" + updatedPresetName + "」",
+                    "Settings saved & updated preset \"" + updatedPresetName + "\"" );
+            } else {
+                msg = act.mWorldReadableOk
+                    ? act.tr("配置已保存（返回游戏或重启即刻生效）", "Settings saved (active on return or restart)")
+                    : (act.mHasRoot
+                        ? act.tr("配置已通过 Root 同步到游戏目录", "Settings synced to game folder via Root")
+                        : act.tr("已保存到本地（请在 LSPosed 启用本模块）", "Saved locally (enable this module in LSPosed)"));
+            }
             Toast.makeText(act, msg, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private static final class AutoRestartGameTask implements Runnable {
+        private final MainActivity act;
+        AutoRestartGameTask(MainActivity act) { this.act = act; }
+        @Override
+        public void run() {
+            if (!act.isFinishing() && !act.isDestroyed()) {
+                act.onForceRestartGameClicked();
+            }
         }
     }
 
@@ -891,21 +999,8 @@ public final class MainActivity extends Activity {
         mIsEn = newIsEn;
         if (!changed) return;
 
-        boolean[] savedCatExpanded = new boolean[EngineConfigSchema.CATEGORY_TITLES.length];
-        for (int i = 0; i < mCategoryCards.size(); ++i) {
-            CategoryCardHolder c = mCategoryCards.get(i);
-            if (c.category >= 0 && c.category < savedCatExpanded.length) {
-                savedCatExpanded[c.category] = c.expanded;
-            }
-        }
-        boolean savedRaceExpanded = (mRaceCard == null) || mRaceCard.expanded;
-        int savedScrollY = (mMainScroll != null) ? mMainScroll.getScrollY() : 0;
-
         dismissManageDialog();
-        buildUi(savedCatExpanded, Boolean.valueOf(savedRaceExpanded));
-        if (mMainScroll != null && savedScrollY > 0) {
-            mMainScroll.post(new RestoreScrollTask(mMainScroll, savedScrollY));
-        }
+        buildUi(null, null);
     }
 
     @Override
@@ -918,6 +1013,7 @@ public final class MainActivity extends Activity {
             w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
             w.setStatusBarColor(COL_BG);
             w.setNavigationBarColor(0xFF0E1420);
+            w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
         }
 
         initPreferences();
@@ -926,6 +1022,21 @@ public final class MainActivity extends Activity {
         mUiBuilt = true;
         ConfigBridgeProvider.setLiveListener(mBridgeListener);
         probeEnvironmentAsync();
+        handleAutoRestartIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleAutoRestartIntent(intent);
+    }
+
+    private void handleAutoRestartIntent(Intent intent) {
+        if (intent != null && intent.getBooleanExtra(EXTRA_AUTO_RESTART_GAME, false)) {
+            intent.removeExtra(EXTRA_AUTO_RESTART_GAME);
+            mMainHandler.post(new AutoRestartGameTask(this));
+        }
     }
 
     @Override
@@ -933,6 +1044,9 @@ public final class MainActivity extends Activity {
         super.onResume();
         if (mUiBuilt) {
             reloadFromPrefsAndRefreshUi();
+            if (mHasRoot) {
+                new Thread(new ResumeOverlayPresetSyncTask(this)).start();
+            }
         }
     }
 
@@ -1168,7 +1282,20 @@ public final class MainActivity extends Activity {
 
     private void setActivePresetId(String id) {
         mActivePresetId = (id != null) ? id : "";
-        mPrefs.edit().putString(UserPresetStore.KEY_ACTIVE_PRESET_ID, mActivePresetId).commit();
+        long nextTs = Math.max(System.currentTimeMillis(), mPrefs.getLong(EngineConfigSchema.KEY_PRESETS_TS, 0L) + 1L);
+        mPrefs.edit()
+            .putString(UserPresetStore.KEY_ACTIVE_PRESET_ID, mActivePresetId)
+            .putLong(EngineConfigSchema.KEY_PRESETS_TS, nextTs)
+            .commit();
+    }
+
+    private void saveUserPresetsToPrefs() {
+        if (mPrefs == null) return;
+        long nextTs = Math.max(System.currentTimeMillis(), mPrefs.getLong(EngineConfigSchema.KEY_PRESETS_TS, 0L) + 1L);
+        mPrefs.edit()
+            .putString(UserPresetStore.KEY_USER_PRESETS, UserPresetStore.toJson(mUserPresets))
+            .putLong(EngineConfigSchema.KEY_PRESETS_TS, nextTs)
+            .commit();
     }
 
     private void saveEngineToPrefs(boolean syncCommit) {
@@ -1202,17 +1329,20 @@ public final class MainActivity extends Activity {
         mParamRows.clear();
         mCategoryCards.clear();
         mRaceRows.clear();
+        mTabViews.clear();
         mRaceCard = null;
+        mInSearchMode = false;
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(COL_BG);
+        root.setFocusableInTouchMode(true);
 
-        // 1. Header
+        // 1. Compact Header
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.VERTICAL);
         header.setBackgroundColor(0xFF0E1420);
-        header.setPadding(dp(16), dp(14), dp(16), dp(12));
+        header.setPadding(dp(14), dp(10), dp(14), dp(10));
 
         LinearLayout titleRow = new LinearLayout(this);
         titleRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -1221,7 +1351,7 @@ public final class MainActivity extends Activity {
         TextView tvTitle = new TextView(this);
         tvTitle.setText("A8++ MassiveRace");
         tvTitle.setTextColor(COL_TEXT_PRI);
-        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
+        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f);
         tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
         titleRow.addView(tvTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -1238,7 +1368,7 @@ public final class MainActivity extends Activity {
         addHSpacer(titleRow, 6);
 
         TextView tvVer = new TextView(this);
-        tvVer.setText(tr("v2.3 控制台", "v2.3 Panel"));
+        tvVer.setText(tr("v3.0.0 控制台", "v3.0.0 Panel"));
         tvVer.setTextColor(COL_CYAN);
         tvVer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         tvVer.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
@@ -1247,23 +1377,12 @@ public final class MainActivity extends Activity {
         titleRow.addView(tvVer);
         header.addView(titleRow);
 
-        TextView tvSub = new TextView(this);
-        tvSub.setText(tr(
-            "Asphalt 8++ 渲染、轨道车、物理气泡与赛事参数调节",
-            "Asphalt 8++ Render, Rail, Physics Bubble & Quick Race Tuning"));
-        tvSub.setTextColor(COL_TEXT_SEC);
-        tvSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        subLp.topMargin = dp(2);
-        header.addView(tvSub, subLp);
-
-        // Status badges row
+        // Compact status badges row
         HorizontalScrollView badgeScroll = new HorizontalScrollView(this);
         badgeScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout.LayoutParams badgeRowLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        badgeRowLp.topMargin = dp(10);
+        badgeRowLp.topMargin = dp(7);
 
         LinearLayout badgeRow = new LinearLayout(this);
         badgeRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -1291,18 +1410,18 @@ public final class MainActivity extends Activity {
         badgeScroll.addView(badgeRow);
         header.addView(badgeScroll, badgeRowLp);
 
-        // Quick live actions row: Time Freeze/Resume + Floating Overlay toggle
+        // Quick live actions row: Time Freeze/Resume + Cinema Mode + Floating Overlay toggle
         LinearLayout quickBar = new LinearLayout(this);
         quickBar.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams qbLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        qbLp.topMargin = dp(9);
+        qbLp.topMargin = dp(8);
 
         mBtnTimeFreeze = new TextView(this);
         mBtnTimeFreeze.setGravity(Gravity.CENTER);
-        mBtnTimeFreeze.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        mBtnTimeFreeze.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         mBtnTimeFreeze.setTypeface(Typeface.DEFAULT_BOLD);
-        mBtnTimeFreeze.setPadding(dp(10), dp(8), dp(10), dp(8));
+        mBtnTimeFreeze.setPadding(dp(8), dp(7), dp(8), dp(7));
         mBtnTimeFreeze.setOnClickListener(new ActionButtonClick(this, 8));
         quickBar.addView(mBtnTimeFreeze, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.05f));
 
@@ -1310,9 +1429,9 @@ public final class MainActivity extends Activity {
 
         mBtnQuickCinema = new TextView(this);
         mBtnQuickCinema.setGravity(Gravity.CENTER);
-        mBtnQuickCinema.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        mBtnQuickCinema.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         mBtnQuickCinema.setTypeface(Typeface.DEFAULT_BOLD);
-        mBtnQuickCinema.setPadding(dp(6), dp(8), dp(6), dp(8));
+        mBtnQuickCinema.setPadding(dp(6), dp(7), dp(6), dp(7));
         mBtnQuickCinema.setOnClickListener(new ActionButtonClick(this, 20));
         quickBar.addView(mBtnQuickCinema, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.95f));
 
@@ -1320,9 +1439,9 @@ public final class MainActivity extends Activity {
 
         mBtnQuickOverlay = new TextView(this);
         mBtnQuickOverlay.setGravity(Gravity.CENTER);
-        mBtnQuickOverlay.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        mBtnQuickOverlay.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         mBtnQuickOverlay.setTypeface(Typeface.DEFAULT_BOLD);
-        mBtnQuickOverlay.setPadding(dp(6), dp(8), dp(6), dp(8));
+        mBtnQuickOverlay.setPadding(dp(6), dp(7), dp(6), dp(7));
         mBtnQuickOverlay.setOnClickListener(new ActionButtonClick(this, 9));
         quickBar.addView(mBtnQuickOverlay, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.95f));
 
@@ -1331,81 +1450,163 @@ public final class MainActivity extends Activity {
 
         // Modified parameter color legend (visible whenever params differ from last game launch)
         mChangeLegend = new TextView(this);
-        mChangeLegend.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        mChangeLegend.setPadding(dp(10), dp(5), dp(10), dp(5));
+        mChangeLegend.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        mChangeLegend.setPadding(dp(10), dp(4), dp(10), dp(4));
         mChangeLegend.setBackground(roundRect(0xFF111827, COL_BORDER, 1, 8));
         mChangeLegend.setVisibility(View.GONE);
         LinearLayout.LayoutParams clLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        clLp.topMargin = dp(7);
+        clLp.topMargin = dp(6);
         header.addView(mChangeLegend, clLp);
 
-        // Search box
+        // Search row with inline clear button
+        LinearLayout searchRow = new LinearLayout(this);
+        searchRow.setOrientation(LinearLayout.HORIZONTAL);
+        searchRow.setGravity(Gravity.CENTER_VERTICAL);
+        searchRow.setBackground(roundRect(COL_SURFACE, COL_BORDER, 1, 10));
+        searchRow.setPadding(dp(10), dp(2), dp(6), dp(2));
+
         mSearchBox = new EditText(this);
         mSearchBox.setSingleLine(true);
         mSearchBox.setHint(tr(
-            "搜索参数（例如：无敌、氮气、重量、撞飞、轨道、渲染、HUD）",
-            "Search params (e.g. god, nitro, weight, speed, rail, render, HUD)"));
+            "搜索全部参数（无敌、氮气、轨道、渲染、HUD...）",
+            "Search all params (god, nitro, rail, render, HUD...)"));
         mSearchBox.setHintTextColor(COL_TEXT_DIM);
         mSearchBox.setTextColor(COL_TEXT_PRI);
-        mSearchBox.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-        mSearchBox.setBackground(roundRect(COL_SURFACE, COL_BORDER, 1, 10));
-        mSearchBox.setPadding(dp(12), dp(8), dp(12), dp(8));
+        mSearchBox.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        mSearchBox.setBackground(null);
+        mSearchBox.setPadding(dp(2), dp(6), dp(4), dp(6));
         if (!mSearchQuery.isEmpty()) {
             mSearchBox.setText(mSearchQuery);
             mSearchBox.setSelection(mSearchQuery.length());
         }
+        searchRow.addView(mSearchBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        mSearchClearBtn = new TextView(this);
+        mSearchClearBtn.setText("\u2715");
+        mSearchClearBtn.setTextColor(COL_TEXT_SEC);
+        mSearchClearBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        mSearchClearBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
+        mSearchClearBtn.setVisibility(mSearchQuery.isEmpty() ? View.GONE : View.VISIBLE);
+        mSearchClearBtn.setOnClickListener(new SearchClearClick(this));
+        searchRow.addView(mSearchClearBtn);
+
         LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        searchLp.topMargin = dp(10);
-        header.addView(mSearchBox, searchLp);
+        searchLp.topMargin = dp(7);
+        header.addView(searchRow, searchLp);
         mSearchBox.addTextChangedListener(new SearchWatcher(this));
 
         root.addView(header, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        // 2. Top Category Tab Strip (tap or swipe left/right to switch)
+        LinearLayout tabWrap = new LinearLayout(this);
+        tabWrap.setOrientation(LinearLayout.VERTICAL);
+        tabWrap.setBackgroundColor(0xFF0C121D);
+        mTabBarContainer = tabWrap;
+
+        View tabTopDiv = new View(this);
+        tabTopDiv.setBackgroundColor(0xFF1A2538);
+        tabWrap.addView(tabTopDiv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        mTabScroll = new HorizontalScrollView(this);
+        mTabScroll.setHorizontalScrollBarEnabled(false);
+        mTabScroll.setPadding(dp(10), dp(7), dp(10), dp(7));
+        mTabScroll.setClipToPadding(false);
+
+        mTabRow = new LinearLayout(this);
+        mTabRow.setOrientation(LinearLayout.HORIZONTAL);
+        mTabRow.setGravity(Gravity.CENTER_VERTICAL);
+        for (int i = 0; i < TAB_ORDER.length; ++i) {
+            TextView tv = new TextView(this);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            tv.setTypeface(Typeface.DEFAULT_BOLD);
+            tv.setPadding(dp(12), dp(6), dp(12), dp(6));
+            tv.setOnClickListener(new TabClickListener(this, i));
+            LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) tLp.leftMargin = dp(6);
+            mTabRow.addView(tv, tLp);
+            mTabViews.add(tv);
+        }
+        mTabScroll.addView(mTabRow);
+        tabWrap.addView(mTabScroll, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         View topDiv = new View(this);
         topDiv.setBackgroundColor(COL_BORDER);
-        root.addView(topDiv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+        tabWrap.addView(topDiv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
 
-        // 2. Scrollable content
-        mMainScroll = new ScrollView(this);
-        mMainScroll.setFillViewport(true);
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(12), dp(12), dp(12), dp(18));
-
-        // Preset Management Card (User presets + Anti-misclick System presets + Undo)
-        content.addView(buildPresetManagementCard());
-
-        int[] catOrder = new int[] {
-            EngineConfigSchema.CAT_UTILITY,
-            EngineConfigSchema.CAT_CHEAT,
-            EngineConfigSchema.CAT_RENDER,
-            EngineConfigSchema.CAT_PHYSICS,
-            EngineConfigSchema.CAT_QUALITY,
-            EngineConfigSchema.CAT_HUD,
-            EngineConfigSchema.CAT_TRAFFIC,
-            EngineConfigSchema.CAT_ADVANCED
-        };
-        for (int ci = 0; ci < catOrder.length; ++ci) {
-            int cat = catOrder[ci];
-            boolean expandDefault = (savedCatExpanded != null && cat < savedCatExpanded.length)
-                ? savedCatExpanded[cat]
-                : (cat == EngineConfigSchema.CAT_UTILITY || cat == EngineConfigSchema.CAT_CHEAT || cat == EngineConfigSchema.CAT_RENDER);
-            CategoryCardHolder card = buildEngineCategoryCard(cat, expandDefault);
-            mCategoryCards.add(card);
-            content.addView(card.cardRoot);
-            if (cat == EngineConfigSchema.CAT_CHEAT) {
-                boolean raceExp = (savedRaceExpanded != null) ? savedRaceExpanded.booleanValue() : true;
-                mRaceCard = buildQuickRaceCard(raceExp);
-                content.addView(mRaceCard.cardRoot);
-            }
-        }
-
-        mMainScroll.addView(content, new ViewGroup.LayoutParams(
+        root.addView(tabWrap, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        root.addView(mMainScroll, new LinearLayout.LayoutParams(
+
+        // Global Undo Banner (shown under tabs when available, accessible from any tab)
+        mUndoBanner = new TextView(this);
+        mUndoBanner.setTextColor(COL_AMBER);
+        mUndoBanner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        mUndoBanner.setTypeface(Typeface.DEFAULT_BOLD);
+        mUndoBanner.setGravity(Gravity.CENTER_VERTICAL);
+        mUndoBanner.setBackground(roundRect(0xFF2B210B, COL_AMBER, 1, 10));
+        mUndoBanner.setPadding(dp(12), dp(7), dp(12), dp(7));
+        mUndoBanner.setOnClickListener(new ActionButtonClick(this, 6));
+        if (mHasUndo) {
+            mUndoBanner.setText(tr(
+                "↩ 撤回「" + mUndoLabelZh + "」，恢复切换前的参数",
+                "↩ Undo \"" + mUndoLabelEn + "\" & restore previous settings"));
+            mUndoBanner.setVisibility(View.VISIBLE);
+        } else {
+            mUndoBanner.setVisibility(View.GONE);
+        }
+        LinearLayout.LayoutParams undoLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        undoLp.leftMargin = dp(12);
+        undoLp.rightMargin = dp(12);
+        undoLp.topMargin = dp(8);
+        root.addView(mUndoBanner, undoLp);
+
+        // 3. Swipeable Tab Pager + Cross-Tab Search Overlay
+        FrameLayout bodyFrame = new FrameLayout(this);
+
+        mPager = new SwipeTabPager(this);
+        mPager.setPageChangeListener(new PagerSelectedListener(this));
+        for (int i = 0; i < TAB_ORDER.length; ++i) {
+            int tabKey = TAB_ORDER[i];
+            ScrollView pageScroll = new ScrollView(this);
+            pageScroll.setFillViewport(true);
+            LinearLayout pageContent = new LinearLayout(this);
+            pageContent.setOrientation(LinearLayout.VERTICAL);
+            pageContent.setPadding(dp(12), dp(10), dp(12), dp(18));
+
+            if (tabKey == TAB_PRESETS) {
+                pageContent.addView(buildPresetManagementCard());
+            } else if (tabKey == TAB_RACE) {
+                mRaceCard = buildQuickRaceCard(true);
+                pageContent.addView(mRaceCard.cardRoot);
+            } else {
+                CategoryCardHolder card = buildEngineCategoryCard(tabKey, true);
+                mCategoryCards.add(card);
+                pageContent.addView(card.cardRoot);
+            }
+            pageScroll.addView(pageContent, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            mPager.addView(pageScroll);
+        }
+        bodyFrame.addView(mPager, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        mSearchScroll = new ScrollView(this);
+        mSearchScroll.setFillViewport(true);
+        mSearchScroll.setVisibility(View.GONE);
+        mSearchResultsContainer = new LinearLayout(this);
+        mSearchResultsContainer.setOrientation(LinearLayout.VERTICAL);
+        mSearchResultsContainer.setPadding(dp(12), dp(10), dp(12), dp(18));
+        mSearchScroll.addView(mSearchResultsContainer, new ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        bodyFrame.addView(mSearchScroll, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        root.addView(bodyFrame, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         // 3. Pinned bottom bar
@@ -1452,10 +1653,101 @@ public final class MainActivity extends Activity {
         root.setOnApplyWindowInsetsListener(new InsetsApplier(this, header, bottomBar));
         setContentView(root);
 
+        if (mCurrentTab < 0 || mCurrentTab >= TAB_ORDER.length) mCurrentTab = 0;
+        mPager.setCurrentPage(mCurrentTab, false);
+        updateTabStyles();
+        scrollTabIntoView(mCurrentTab);
         updateChangeLegend();
         if (!mSearchQuery.isEmpty()) {
             applySearchFilter(mSearchQuery);
         }
+    }
+
+    private String getTabLabel(int tabKey) {
+        if (tabKey == TAB_PRESETS) return tr("预设", "Presets");
+        if (tabKey == TAB_RACE)    return tr("赛事", "Race");
+        String[] zh = {"渲染", "物理", "画质", "HUD", "交通", "高级", "作弊", "功能"};
+        String[] en = {"Render", "Phys", "Quality", "HUD", "Traffic", "Adv", "Cheats", "Tools"};
+        if (tabKey >= 0 && tabKey < zh.length) return mIsEn ? en[tabKey] : zh[tabKey];
+        return "";
+    }
+
+    private int getTabModState(int tabKey) {
+        if (tabKey == TAB_PRESETS) return 0;
+        if (tabKey == TAB_RACE) {
+            for (int f = 0; f < 5; ++f) {
+                if (isRaceFieldModified(f)) return 2;
+            }
+            return 0;
+        }
+        int state = 0;
+        for (int i = 0; i < EngineConfigSchema.PARAMS.length; ++i) {
+            EngineConfigSchema.ParamDef def = EngineConfigSchema.PARAMS[i];
+            if (def.category != tabKey) continue;
+            if (isParamModified(def.index)) {
+                if (def.requiresRestart) return 2;
+                state = 1;
+            }
+        }
+        return state;
+    }
+
+    private void updateTabStyles() {
+        for (int i = 0; i < mTabViews.size() && i < TAB_ORDER.length; ++i) {
+            TextView tv = mTabViews.get(i);
+            int tabKey = TAB_ORDER[i];
+            boolean sel = (i == mCurrentTab);
+            int modState = getTabModState(tabKey);
+            String baseLabel = getTabLabel(tabKey);
+
+            int accent = COL_CYAN;
+            int selBg  = COL_CYAN_BG;
+            if (tabKey == TAB_PRESETS) {
+                accent = COL_AMBER;
+                selBg  = 0xFF332106;
+            } else if (tabKey == TAB_RACE) {
+                accent = COL_ORANGE_1;
+                selBg  = 0xFF33180A;
+            } else if (tabKey == EngineConfigSchema.CAT_CHEAT) {
+                accent = COL_PURPLE;
+                selBg  = 0xFF28163D;
+            }
+
+            if (modState > 0) {
+                String full = baseLabel + " •";
+                SpannableString ss = new SpannableString(full);
+                int dotCol = (modState == 2) ? 0xFFFF8C2E : COL_GREEN;
+                ss.setSpan(new ForegroundColorSpan(dotCol), baseLabel.length(), full.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                tv.setText(ss);
+            } else {
+                tv.setText(baseLabel);
+            }
+            tv.setTextColor(sel ? Color.WHITE : (tabKey == TAB_PRESETS ? COL_AMBER : COL_TEXT_SEC));
+            int stroke = sel ? accent : (modState == 2 ? 0xFF7A4416 : (modState == 1 ? 0xFF1A5736 : COL_BORDER));
+            tv.setBackground(roundRect(sel ? selBg : COL_SURFACE, stroke, 1, 16));
+        }
+    }
+
+    private void scrollTabIntoView(int idx) {
+        if (mTabScroll == null || idx < 0 || idx >= mTabViews.size()) return;
+        mTabScroll.post(new CenterTabTask(mTabScroll, mTabViews.get(idx)));
+    }
+
+    private void selectTab(int idx, boolean smooth) {
+        if (idx < 0 || idx >= TAB_ORDER.length) return;
+        mCurrentTab = idx;
+        if (mPager != null) {
+            mPager.setCurrentPage(idx, smooth);
+        }
+        updateTabStyles();
+        scrollTabIntoView(idx);
+    }
+
+    private void onPagerPageSelected(int idx) {
+        if (idx < 0 || idx >= TAB_ORDER.length) return;
+        mCurrentTab = idx;
+        updateTabStyles();
+        scrollTabIntoView(idx);
     }
 
     private TextView makeStatusBadge(String text, int color) {
@@ -1478,16 +1770,18 @@ public final class MainActivity extends Activity {
     // Preset Management Card (User Presets + Protected System Presets + Undo)
     // ------------------------------------------------------------------------
     private View buildPresetManagementCard() {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(roundRect(COL_SURFACE, COL_BORDER, 1, 14));
-        card.setPadding(dp(14), dp(12), dp(14), dp(12));
-        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        cardLp.bottomMargin = dp(10);
-        card.setLayoutParams(cardLp);
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
 
-        // Top header row: title + [+ 新建预设] + [管理]
+        // Card 1: My Custom Presets
+        LinearLayout userCard = new LinearLayout(this);
+        userCard.setOrientation(LinearLayout.VERTICAL);
+        userCard.setBackground(roundRect(COL_SURFACE, COL_BORDER, 1, 14));
+        userCard.setPadding(dp(14), dp(12), dp(14), dp(12));
+        LinearLayout.LayoutParams ucLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ucLp.bottomMargin = dp(10);
+
         LinearLayout topRow = new LinearLayout(this);
         topRow.setOrientation(LinearLayout.HORIZONTAL);
         topRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -1496,134 +1790,126 @@ public final class MainActivity extends Activity {
         titleCol.setOrientation(LinearLayout.VERTICAL);
 
         TextView tvTitle = new TextView(this);
-        tvTitle.setText(tr("我的预设与方案管理", "Presets & Profiles"));
+        tvTitle.setText(tr("我的自定义预设", "My Custom Presets"));
         tvTitle.setTextColor(COL_TEXT_PRI);
-        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
         tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
         titleCol.addView(tvTitle);
 
         mPresetActiveSub = new TextView(this);
         mPresetActiveSub.setTextColor(COL_TEXT_SEC);
-        mPresetActiveSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        titleCol.addView(mPresetActiveSub);
+        mPresetActiveSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        LinearLayout.LayoutParams psLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        psLp.topMargin = dp(2);
+        titleCol.addView(mPresetActiveSub, psLp);
 
         topRow.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView btnNew = new TextView(this);
-        btnNew.setText(tr("+ 新建预设", "+ New"));
+        btnNew.setText(tr("+ 新建预设", "+ New Preset"));
         btnNew.setTextColor(COL_GREEN);
         btnNew.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         btnNew.setTypeface(Typeface.DEFAULT_BOLD);
         btnNew.setBackground(roundRect(COL_GREEN_BG, COL_GREEN, 1, 14));
-        btnNew.setPadding(dp(10), dp(5), dp(10), dp(5));
+        btnNew.setPadding(dp(11), dp(6), dp(11), dp(6));
         btnNew.setOnClickListener(new ActionButtonClick(this, 4));
         topRow.addView(btnNew);
 
-        addHSpacer(topRow, 6);
+        userCard.addView(topRow);
 
-        TextView btnManage = new TextView(this);
-        btnManage.setText(tr("管理", "Manage"));
-        btnManage.setTextColor(COL_CYAN);
-        btnManage.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        btnManage.setTypeface(Typeface.DEFAULT_BOLD);
-        btnManage.setBackground(roundRect(COL_CYAN_BG, COL_CYAN, 1, 14));
-        btnManage.setPadding(dp(10), dp(5), dp(10), dp(5));
-        btnManage.setOnClickListener(new ActionButtonClick(this, 5));
-        topRow.addView(btnManage);
-
-        card.addView(topRow);
-
-        // Undo Banner (hidden until a preset switch or reset happens)
-        mUndoBanner = new TextView(this);
-        mUndoBanner.setTextColor(COL_AMBER);
-        mUndoBanner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        mUndoBanner.setTypeface(Typeface.DEFAULT_BOLD);
-        mUndoBanner.setGravity(Gravity.CENTER_VERTICAL);
-        mUndoBanner.setBackground(roundRect(0xFF2B210B, COL_AMBER, 1, 10));
-        mUndoBanner.setPadding(dp(10), dp(7), dp(10), dp(7));
-        mUndoBanner.setOnClickListener(new ActionButtonClick(this, 6));
-        if (mHasUndo) {
-            mUndoBanner.setText(tr(
-                "↩ 撤回「" + mUndoLabelZh + "」，恢复切换前的参数",
-                "↩ Undo \"" + mUndoLabelEn + "\" & restore previous settings"));
-            mUndoBanner.setVisibility(View.VISIBLE);
-        } else {
-            mUndoBanner.setVisibility(View.GONE);
-        }
-        LinearLayout.LayoutParams undoLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        undoLp.topMargin = dp(8);
-        card.addView(mUndoBanner, undoLp);
-
-        // User presets horizontal strip
-        HorizontalScrollView userHsv = new HorizontalScrollView(this);
-        userHsv.setHorizontalScrollBarEnabled(false);
-        LinearLayout.LayoutParams userHsvLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        userHsvLp.topMargin = dp(9);
         mUserPresetsRow = new LinearLayout(this);
-        mUserPresetsRow.setOrientation(LinearLayout.HORIZONTAL);
-        mUserPresetsRow.setGravity(Gravity.CENTER_VERTICAL);
-        userHsv.addView(mUserPresetsRow);
-        card.addView(userHsv, userHsvLp);
+        mUserPresetsRow.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams listLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        listLp.topMargin = dp(10);
+        userCard.addView(mUserPresetsRow, listLp);
 
         rebuildUserPresetChips();
+        page.addView(userCard, ucLp);
 
-        // Divider + System presets label
-        View div = new View(this);
-        div.setBackgroundColor(0xFF1D2940);
-        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
-        divLp.topMargin = dp(9);
-        divLp.bottomMargin = dp(7);
-        card.addView(div, divLp);
+        // Card 2: Built-in System Presets + Reset All
+        LinearLayout sysCard = new LinearLayout(this);
+        sysCard.setOrientation(LinearLayout.VERTICAL);
+        sysCard.setBackground(roundRect(COL_SURFACE, COL_BORDER, 1, 14));
+        sysCard.setPadding(dp(14), dp(12), dp(14), dp(12));
 
-        TextView sysLabel = new TextView(this);
-        sysLabel.setText(tr(
-            "系统预设（点击需二次确认防误触 · 长按可复制为我的预设）",
-            "Built-in Presets (tap confirms before apply · long-press to copy)"));
-        sysLabel.setTextColor(COL_TEXT_DIM);
-        sysLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        card.addView(sysLabel);
+        TextView sysTitle = new TextView(this);
+        sysTitle.setText(tr("系统预设方案", "Built-in Presets"));
+        sysTitle.setTextColor(COL_AMBER);
+        sysTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        sysTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        sysCard.addView(sysTitle);
 
-        HorizontalScrollView sysHsv = new HorizontalScrollView(this);
-        sysHsv.setHorizontalScrollBarEnabled(false);
-        LinearLayout.LayoutParams sysHsvLp = new LinearLayout.LayoutParams(
+        TextView sysSub = new TextView(this);
+        sysSub.setText(tr(
+            "只读模板，应用前需二次确认防误触，也可复制一份为自定义预设",
+            "Read-only templates with confirmation before apply; copy to customize"));
+        sysSub.setTextColor(COL_TEXT_SEC);
+        sysSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        LinearLayout.LayoutParams ssLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        sysHsvLp.topMargin = dp(6);
-
-        LinearLayout sysRow = new LinearLayout(this);
-        sysRow.setOrientation(LinearLayout.HORIZONTAL);
+        ssLp.topMargin = dp(2);
+        ssLp.bottomMargin = dp(8);
+        sysCard.addView(sysSub, ssLp);
 
         for (int i = 0; i < mBuiltins.length; ++i) {
-            if (i > 0) addHSpacer(sysRow, 7);
             UserPresetStore.BuiltinPreset bp = mBuiltins[i];
-            TextView chip = new TextView(this);
-            chip.setText(bp.getName(mIsEn));
-            chip.setTextColor(bp.accentColor);
-            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-            chip.setTypeface(Typeface.DEFAULT_BOLD);
-            chip.setBackground(roundRect(COL_SURFACE_ALT, bp.accentColor, 1, 16));
-            chip.setPadding(dp(11), dp(6), dp(11), dp(6));
-            chip.setOnClickListener(new ActionButtonClick(this, 10 + i));
-            chip.setOnLongClickListener(new BuiltinPresetLongClick(this, i));
-            sysRow.addView(chip);
+            LinearLayout item = new LinearLayout(this);
+            item.setOrientation(LinearLayout.VERTICAL);
+            item.setBackground(roundRect(COL_SURFACE_ALT, COL_BORDER, 1, 10));
+            item.setPadding(dp(11), dp(9), dp(11), dp(9));
+            LinearLayout.LayoutParams iLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            iLp.bottomMargin = dp(8);
+
+            TextView tName = new TextView(this);
+            tName.setText(bp.getName(mIsEn));
+            tName.setTextColor(bp.accentColor);
+            tName.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+            tName.setTypeface(Typeface.DEFAULT_BOLD);
+            item.addView(tName);
+
+            TextView tSum = new TextView(this);
+            tSum.setText(bp.summaryText(mIsEn));
+            tSum.setTextColor(COL_TEXT_SEC);
+            tSum.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            LinearLayout.LayoutParams smLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            smLp.topMargin = dp(2);
+            item.addView(tSum, smLp);
+
+            LinearLayout actRow = new LinearLayout(this);
+            actRow.setOrientation(LinearLayout.HORIZONTAL);
+            actRow.addView(makeSmallActionBtn(tr("应用", "Apply"), bp.accentColor, COL_SURFACE,
+                new ManageRowButtonClick(this, 6, null, i)));
+            addHSpacer(actRow, 8);
+            actRow.addView(makeSmallActionBtn(tr("复制为我的预设", "Copy to Mine"), COL_CYAN, COL_CYAN_BG,
+                new ManageRowButtonClick(this, 7, null, i)));
+            LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            aLp.topMargin = dp(8);
+            item.addView(actRow, aLp);
+
+            sysCard.addView(item, iLp);
         }
 
-        addHSpacer(sysRow, 7);
-        TextView resetChip = new TextView(this);
-        resetChip.setText(tr("重置全部", "Reset All"));
-        resetChip.setTextColor(COL_TEXT_SEC);
-        resetChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        resetChip.setBackground(roundRect(COL_SURFACE_ALT, COL_BORDER, 1, 16));
-        resetChip.setPadding(dp(11), dp(6), dp(11), dp(6));
-        resetChip.setOnClickListener(new ActionButtonClick(this, 3));
-        sysRow.addView(resetChip);
+        TextView resetBtn = new TextView(this);
+        resetBtn.setText(tr("重置全部参数为默认", "Reset All Parameters to Default"));
+        resetBtn.setGravity(Gravity.CENTER);
+        resetBtn.setTextColor(COL_RED);
+        resetBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        resetBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        resetBtn.setBackground(roundRect(0xFF2B1216, COL_RED, 1, 10));
+        resetBtn.setPadding(dp(12), dp(9), dp(12), dp(9));
+        resetBtn.setOnClickListener(new ActionButtonClick(this, 3));
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rLp.topMargin = dp(2);
+        sysCard.addView(resetBtn, rLp);
 
-        sysHsv.addView(sysRow);
-        card.addView(sysHsv, sysHsvLp);
-
-        return card;
+        page.addView(sysCard);
+        return page;
     }
 
     private void rebuildUserPresetChips() {
@@ -1634,40 +1920,83 @@ public final class MainActivity extends Activity {
         if (mPresetActiveSub != null) {
             if (activeP != null) {
                 mPresetActiveSub.setText(tr(
-                    "已保存 " + mUserPresets.size() + " 个 · 当前参照：「" + activeP.name + "」",
-                    mUserPresets.size() + " saved · Active: \"" + activeP.name + "\""));
+                    "已保存 " + mUserPresets.size() + " 个 · 当前激活：「" + activeP.name + "」（保存配置自动更新）",
+                    mUserPresets.size() + " saved · Active: \"" + activeP.name + "\" (auto-updated on Save)"));
             } else {
                 mPresetActiveSub.setText(tr(
-                    "已保存 " + mUserPresets.size() + " 个自定义预设（点击预设可应用/覆盖/复制/删除）",
-                    mUserPresets.size() + " custom presets (tap to apply / overwrite / copy / delete)"));
+                    "已保存 " + mUserPresets.size() + " 个自定义预设 · 与局内悬浮窗实时互通",
+                    mUserPresets.size() + " custom presets · Synced live with overlay"));
             }
         }
 
         if (mUserPresets.isEmpty()) {
             TextView empty = new TextView(this);
             empty.setText(tr(
-                "暂无自定义预设 — 调好参数后点击「+ 新建预设」保存，防止手滑丢失",
-                "No custom presets yet — tap \"+ New\" to save your tuned settings"));
+                "暂无自定义预设 — 调好参数后点击右上角「+ 新建预设」保存，或从下方系统预设复制。",
+                "No custom presets yet — tap \"+ New Preset\" above to save your tuned settings."));
             empty.setTextColor(COL_TEXT_DIM);
-            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-            empty.setPadding(dp(2), dp(4), dp(2), dp(4));
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            empty.setPadding(dp(4), dp(6), dp(4), dp(4));
             mUserPresetsRow.addView(empty);
             return;
         }
 
         for (int i = 0; i < mUserPresets.size(); ++i) {
-            if (i > 0) addHSpacer(mUserPresetsRow, 7);
             UserPresetStore.UserPreset p = mUserPresets.get(i);
             boolean isActive = p.id != null && p.id.equals(mActivePresetId);
-            TextView chip = new TextView(this);
-            chip.setText((isActive ? "★ " : "") + p.name);
-            chip.setTextColor(isActive ? Color.WHITE : COL_CYAN);
-            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-            chip.setTypeface(Typeface.DEFAULT_BOLD);
-            chip.setBackground(roundRect(isActive ? 0xFF10496B : COL_CYAN_BG, COL_CYAN, 1, 16));
-            chip.setPadding(dp(12), dp(6), dp(12), dp(6));
-            chip.setOnClickListener(new UserPresetChipClick(this, p.id));
-            mUserPresetsRow.addView(chip);
+
+            LinearLayout item = new LinearLayout(this);
+            item.setOrientation(LinearLayout.VERTICAL);
+            item.setBackground(roundRect(
+                isActive ? 0xFF102A40 : COL_SURFACE_ALT,
+                isActive ? COL_CYAN : COL_BORDER, 1, 10));
+            item.setPadding(dp(11), dp(9), dp(11), dp(9));
+            LinearLayout.LayoutParams iLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) iLp.topMargin = dp(8);
+
+            TextView tName = new TextView(this);
+            tName.setText((isActive ? "★ " : "") + p.name);
+            tName.setTextColor(isActive ? Color.WHITE : COL_TEXT_PRI);
+            tName.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+            tName.setTypeface(Typeface.DEFAULT_BOLD);
+            item.addView(tName);
+
+            TextView tSum = new TextView(this);
+            tSum.setText(p.summaryText(mIsEn));
+            tSum.setTextColor(isActive ? 0xFFB8D4EC : COL_TEXT_SEC);
+            tSum.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            LinearLayout.LayoutParams smLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            smLp.topMargin = dp(2);
+            item.addView(tSum, smLp);
+
+            HorizontalScrollView actScroll = new HorizontalScrollView(this);
+            actScroll.setHorizontalScrollBarEnabled(false);
+            LinearLayout actRow = new LinearLayout(this);
+            actRow.setOrientation(LinearLayout.HORIZONTAL);
+            actRow.addView(makeSmallActionBtn(tr("应用", "Apply"), COL_CYAN, COL_CYAN_BG,
+                new ManageRowButtonClick(this, 1, p.id, -1)));
+            addHSpacer(actRow, 6);
+            actRow.addView(makeSmallActionBtn(tr("覆盖", "Overwrite"), COL_GREEN, COL_GREEN_BG,
+                new ManageRowButtonClick(this, 2, p.id, -1)));
+            addHSpacer(actRow, 6);
+            actRow.addView(makeSmallActionBtn(tr("复制", "Copy"), COL_AMBER, 0xFF2B210B,
+                new ManageRowButtonClick(this, 3, p.id, -1)));
+            addHSpacer(actRow, 6);
+            actRow.addView(makeSmallActionBtn(tr("重命名", "Rename"), COL_TEXT_PRI, COL_SURFACE,
+                new ManageRowButtonClick(this, 4, p.id, -1)));
+            addHSpacer(actRow, 6);
+            actRow.addView(makeSmallActionBtn(tr("删除", "Delete"), COL_RED, 0xFF331418,
+                new ManageRowButtonClick(this, 5, p.id, -1)));
+            actScroll.addView(actRow);
+
+            LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            aLp.topMargin = dp(8);
+            item.addView(actScroll, aLp);
+
+            mUserPresetsRow.addView(item, iLp);
         }
     }
 
@@ -1930,7 +2259,7 @@ public final class MainActivity extends Activity {
         p.raceTraffic = mRaceTraffic;
         p.updatedAt = System.currentTimeMillis();
         setActivePresetId(p.id);
-        UserPresetStore.saveAll(mPrefs, mUserPresets);
+        saveUserPresetsToPrefs();
         commitCurrentAsBaseline();
         rebuildUserPresetChips();
         refreshManageDialogIfShowing();
@@ -1992,7 +2321,7 @@ public final class MainActivity extends Activity {
             if (presetId.equals(mActivePresetId)) {
                 setActivePresetId("");
             }
-            UserPresetStore.saveAll(mPrefs, mUserPresets);
+            saveUserPresetsToPrefs();
             rebuildUserPresetChips();
             refreshManageDialogIfShowing();
             sendGameBroadcast(EngineConfigSchema.ACTION_LIVE_SYNC, null, false);
@@ -2256,23 +2585,23 @@ public final class MainActivity extends Activity {
         hdr.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView arrow = new TextView(this);
-        arrow.setText(expandedDefault ? "▲" : "▼");
-        arrow.setTextColor(COL_CYAN);
-        arrow.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        arrow.setPadding(dp(8), dp(4), dp(4), dp(4));
+        arrow.setVisibility(View.GONE);
         hdr.addView(arrow);
 
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(dp(14), 0, dp(14), dp(10));
-        body.setVisibility(expandedDefault ? View.VISIBLE : View.GONE);
+        body.setVisibility(View.VISIBLE);
 
         h.cardRoot = card;
         h.body = body;
         h.arrow = arrow;
+        h.expanded = true;
 
-        hdr.setOnClickListener(new CardToggleClick(h));
         card.addView(hdr);
+        View hdrDiv = new View(this);
+        hdrDiv.setBackgroundColor(0xFF1D2940);
+        card.addView(hdrDiv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
         card.addView(body);
         return h;
     }
@@ -2549,6 +2878,7 @@ public final class MainActivity extends Activity {
                     restartCnt > 0 ? 0xFFFF8C2E : COL_GREEN, 1, 8));
             }
         }
+        updateTabStyles();
     }
 
     private void updateAllModifiedStyles() {
@@ -2689,10 +3019,10 @@ public final class MainActivity extends Activity {
         String defLabel = tr("默认", "Def");
         addRaceRow(card, 0,
             tr("参赛车手总数", "Total Racers"),
-            tr("支持 1 ~ 2048+ 车手同场竞技", "Supports 1 ~ 2048+ racers on track"),
+            tr("支持 1 ~ 16384 车手同场竞技", "Supports 1 ~ 16384 racers on track"),
             "参赛车手总数 racers count ai",
-            new int[]{0, 32, 128, 512, 1024, 2048},
-            new String[]{defLabel, "32", "128", "512", "1024", "2048"});
+            new int[]{0, 512, 1024, 2048, 4096, 10000},
+            new String[]{defLabel, "512", "1024", "2048", "4096", "10K"});
         addRaceRow(card, 1,
             tr("比赛圈数", "Race Laps"),
             tr("自定义快速比赛圈数（1 ~ 99）", "Custom Quick Race lap count (1 ~ 99)"),
@@ -2717,8 +3047,8 @@ public final class MainActivity extends Activity {
             tr("交通车密度", "Traffic Density"),
             tr("快速比赛赛道交通车分布总数", "Total traffic vehicles spawned in Quick Race"),
             "交通车密度 traffic density cars",
-            new int[]{0, 32, 128, 512, 1024, 2048},
-            new String[]{defLabel, "32", "128", "512", "1024", "2048"});
+            new int[]{0, 128, 512, 2048, 4096, 8192},
+            new String[]{defLabel, "128", "512", "2048", "4096", "8192"});
 
         return card;
     }
@@ -2904,52 +3234,177 @@ public final class MainActivity extends Activity {
     // ------------------------------------------------------------------------
     // Search / Filter
     // ------------------------------------------------------------------------
-    private void applySearchFilter(String rawQuery) {
-        String q = rawQuery.toLowerCase(Locale.ROOT);
-        boolean filtering = !q.isEmpty();
+    private static void detachFromParent(View v) {
+        if (v == null) return;
+        ViewGroup p = (ViewGroup) v.getParent();
+        if (p != null) p.removeView(v);
+    }
 
+    private void restoreRowsToTabCards() {
+        if (mSearchResultsContainer != null) {
+            mSearchResultsContainer.removeAllViews();
+        }
         for (int c = 0; c < mCategoryCards.size(); ++c) {
             CategoryCardHolder card = mCategoryCards.get(c);
-            int visibleCount = 0;
+            card.body.removeAllViews();
+            boolean first = true;
             for (int i = 0; i < mParamRows.size(); ++i) {
                 ParamRowHolder row = mParamRows.get(i);
                 if (row.card != card) continue;
-                boolean match = !filtering
-                    || row.def.title.toLowerCase(Locale.ROOT).contains(q)
+                detachFromParent(row.rowRoot);
+                if (!first) {
+                    View div = new View(this);
+                    div.setBackgroundColor(0xFF1D2940);
+                    card.body.addView(div, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+                }
+                first = false;
+                row.rowRoot.setVisibility(View.VISIBLE);
+                card.body.addView(row.rowRoot);
+            }
+        }
+        if (mRaceCard != null) {
+            mRaceCard.body.removeAllViews();
+            for (int i = 0; i < mRaceRows.size(); ++i) {
+                RaceRowHolder r = mRaceRows.get(i);
+                detachFromParent(r.rowRoot);
+                if (i > 0) {
+                    View div = new View(this);
+                    div.setBackgroundColor(0xFF1D2940);
+                    mRaceCard.body.addView(div, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+                }
+                r.rowRoot.setVisibility(View.VISIBLE);
+                mRaceCard.body.addView(r.rowRoot);
+            }
+        }
+    }
+
+    private void applySearchFilter(String rawQuery) {
+        String q = rawQuery != null ? rawQuery.toLowerCase(Locale.ROOT) : "";
+        boolean filtering = !q.isEmpty();
+        if (mSearchClearBtn != null) {
+            mSearchClearBtn.setVisibility(filtering ? View.VISIBLE : View.GONE);
+        }
+
+        if (!filtering) {
+            if (mInSearchMode) {
+                mInSearchMode = false;
+                restoreRowsToTabCards();
+                if (mSearchScroll != null) mSearchScroll.setVisibility(View.GONE);
+                if (mTabBarContainer != null) mTabBarContainer.setVisibility(View.VISIBLE);
+                if (mPager != null) mPager.setVisibility(View.VISIBLE);
+            }
+            return;
+        }
+
+        mInSearchMode = true;
+        if (mTabBarContainer != null) mTabBarContainer.setVisibility(View.GONE);
+        if (mPager != null) mPager.setVisibility(View.GONE);
+        if (mSearchScroll != null) mSearchScroll.setVisibility(View.VISIBLE);
+        if (mSearchResultsContainer == null) return;
+
+        mSearchResultsContainer.removeAllViews();
+        int totalMatches = 0;
+
+        // 1. Matching Quick Race fields
+        List<RaceRowHolder> matchedRace = new ArrayList<>();
+        for (int i = 0; i < mRaceRows.size(); ++i) {
+            RaceRowHolder r = mRaceRows.get(i);
+            if (r.keywords.toLowerCase(Locale.ROOT).contains(q)) {
+                matchedRace.add(r);
+            }
+        }
+        if (!matchedRace.isEmpty()) {
+            LinearLayout secCard = new LinearLayout(this);
+            secCard.setOrientation(LinearLayout.VERTICAL);
+            secCard.setBackground(roundRect(COL_SURFACE, COL_BORDER, 1, 14));
+            secCard.setPadding(dp(14), dp(10), dp(14), dp(10));
+            LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            scLp.bottomMargin = dp(10);
+
+            TextView hdr = new TextView(this);
+            hdr.setText(tr("赛事 · 快速比赛参数", "Race · Quick Race Overrides"));
+            hdr.setTextColor(COL_ORANGE_1);
+            hdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            hdr.setTypeface(Typeface.DEFAULT_BOLD);
+            hdr.setPadding(0, 0, 0, dp(4));
+            secCard.addView(hdr);
+
+            for (int i = 0; i < matchedRace.size(); ++i) {
+                RaceRowHolder r = matchedRace.get(i);
+                detachFromParent(r.rowRoot);
+                if (i > 0) {
+                    View div = new View(this);
+                    div.setBackgroundColor(0xFF1D2940);
+                    secCard.addView(div, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+                }
+                r.rowRoot.setVisibility(View.VISIBLE);
+                secCard.addView(r.rowRoot);
+                ++totalMatches;
+            }
+            mSearchResultsContainer.addView(secCard, scLp);
+        }
+
+        // 2. Matching Engine Params grouped by category
+        for (int c = 0; c < mCategoryCards.size(); ++c) {
+            CategoryCardHolder card = mCategoryCards.get(c);
+            List<ParamRowHolder> matched = new ArrayList<>();
+            for (int i = 0; i < mParamRows.size(); ++i) {
+                ParamRowHolder row = mParamRows.get(i);
+                if (row.card != card) continue;
+                boolean match = row.def.title.toLowerCase(Locale.ROOT).contains(q)
                     || row.def.desc.toLowerCase(Locale.ROOT).contains(q)
                     || row.def.titleEn.toLowerCase(Locale.ROOT).contains(q)
                     || row.def.descEn.toLowerCase(Locale.ROOT).contains(q)
                     || row.def.key.toLowerCase(Locale.ROOT).contains(q)
                     || (row.def.experimental && (q.contains("实验") || q.contains("exp")));
-                row.rowRoot.setVisibility(match ? View.VISIBLE : View.GONE);
-                if (match) ++visibleCount;
+                if (match) matched.add(row);
             }
-            card.cardRoot.setVisibility(visibleCount > 0 ? View.VISIBLE : View.GONE);
-            if (filtering && visibleCount > 0) {
-                card.body.setVisibility(View.VISIBLE);
-                card.arrow.setText("▲");
-            } else if (!filtering) {
-                card.body.setVisibility(card.expanded ? View.VISIBLE : View.GONE);
-                card.arrow.setText(card.expanded ? "▲" : "▼");
+            if (matched.isEmpty()) continue;
+
+            LinearLayout secCard = new LinearLayout(this);
+            secCard.setOrientation(LinearLayout.VERTICAL);
+            secCard.setBackground(roundRect(COL_SURFACE, COL_BORDER, 1, 14));
+            secCard.setPadding(dp(14), dp(10), dp(14), dp(10));
+            LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            scLp.bottomMargin = dp(10);
+
+            TextView hdr = new TextView(this);
+            hdr.setText(getTabLabel(card.category) + " · " + EngineConfigSchema.getCategoryTitle(card.category, mIsEn));
+            hdr.setTextColor(card.category == EngineConfigSchema.CAT_CHEAT ? COL_PURPLE : COL_CYAN);
+            hdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            hdr.setTypeface(Typeface.DEFAULT_BOLD);
+            hdr.setPadding(0, 0, 0, dp(4));
+            secCard.addView(hdr);
+
+            for (int i = 0; i < matched.size(); ++i) {
+                ParamRowHolder row = matched.get(i);
+                detachFromParent(row.rowRoot);
+                if (i > 0) {
+                    View div = new View(this);
+                    div.setBackgroundColor(0xFF1D2940);
+                    secCard.addView(div, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+                }
+                row.rowRoot.setVisibility(View.VISIBLE);
+                secCard.addView(row.rowRoot);
+                ++totalMatches;
             }
+            mSearchResultsContainer.addView(secCard, scLp);
         }
 
-        if (mRaceCard != null) {
-            int visibleRace = 0;
-            for (int i = 0; i < mRaceRows.size(); ++i) {
-                RaceRowHolder r = mRaceRows.get(i);
-                boolean match = !filtering || r.keywords.toLowerCase(Locale.ROOT).contains(q);
-                r.rowRoot.setVisibility(match ? View.VISIBLE : View.GONE);
-                if (match) ++visibleRace;
-            }
-            mRaceCard.cardRoot.setVisibility(visibleRace > 0 ? View.VISIBLE : View.GONE);
-            if (filtering && visibleRace > 0) {
-                mRaceCard.body.setVisibility(View.VISIBLE);
-                mRaceCard.arrow.setText("▲");
-            } else if (!filtering) {
-                mRaceCard.body.setVisibility(mRaceCard.expanded ? View.VISIBLE : View.GONE);
-                mRaceCard.arrow.setText(mRaceCard.expanded ? "▲" : "▼");
-            }
+        if (totalMatches == 0) {
+            TextView empty = new TextView(this);
+            empty.setText(tr("未找到与「" + rawQuery + "」匹配的参数", "No parameters match \"" + rawQuery + "\""));
+            empty.setGravity(Gravity.CENTER);
+            empty.setTextColor(COL_TEXT_SEC);
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            empty.setPadding(dp(16), dp(36), dp(16), dp(36));
+            mSearchResultsContainer.addView(empty);
         }
     }
 
@@ -3008,6 +3463,36 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private boolean importOverlayPresetsViaRootIfNewer() {
+        if (!mHasRoot || mPrefs == null) return false;
+        Process p = null;
+        try {
+            p = Runtime.getRuntime().exec(new String[]{"su", "-c", "cat " + EngineConfigSchema.GAME_PRESETS_SYNC + " 2>/dev/null"});
+            BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), "UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line);
+            p.waitFor();
+            if (sb.length() == 0) return false;
+            JSONObject o = new JSONObject(sb.toString());
+            long fileTs = o.optLong("ts", 0L);
+            long curTs = mPrefs.getLong(EngineConfigSchema.KEY_PRESETS_TS, 0L);
+            String raw = o.optString("user_presets", "");
+            if (fileTs <= curTs || raw.isEmpty()) return false;
+            String aid = o.optString("active_preset_id", "");
+            mPrefs.edit()
+                .putString(UserPresetStore.KEY_USER_PRESETS, raw)
+                .putString(UserPresetStore.KEY_ACTIVE_PRESET_ID, aid)
+                .putLong(EngineConfigSchema.KEY_PRESETS_TS, fileTs)
+                .commit();
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (p != null) p.destroy();
+        }
+    }
+
     private int runSuCommand(String cmd) {
         Process p = null;
         try {
@@ -3044,8 +3529,25 @@ public final class MainActivity extends Activity {
     private void onSaveClicked() {
         saveEngineToPrefs(true);
         if (mRaceTs > 0L) saveRaceToPrefs(true);
+        String updatedPresetName = null;
+        UserPresetStore.UserPreset activeP = findUserPreset(mActivePresetId);
+        if (activeP != null) {
+            System.arraycopy(mEngineVals, 0, activeP.engineVals, 0,
+                Math.min(mEngineVals.length, activeP.engineVals.length));
+            activeP.raceRacers    = mRaceRacers;
+            activeP.raceLaps      = mRaceLaps;
+            activeP.raceElimMs    = mRaceElimMs;
+            activeP.raceKnockdown = mRaceKnockdown;
+            activeP.raceTraffic   = mRaceTraffic;
+            activeP.updatedAt     = System.currentTimeMillis();
+            saveUserPresetsToPrefs();
+            rebuildUserPresetChips();
+            refreshManageDialogIfShowing();
+            updatedPresetName = activeP.name;
+        }
         commitCurrentAsBaseline();
-        new Thread(new SaveSyncTask(this)).start();
+        sendGameBroadcast(EngineConfigSchema.ACTION_LIVE_SYNC, null, false);
+        new Thread(new SaveSyncTask(this, updatedPresetName)).start();
     }
 
     private void onForceRestartGameClicked() {

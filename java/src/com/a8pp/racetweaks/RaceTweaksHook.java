@@ -23,7 +23,12 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.lang.ref.WeakReference;
 import java.util.Locale;
 
@@ -46,6 +51,7 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
     private static volatile boolean sOverlayEnabled = false;
     private static XSharedPreferences sXPrefs = null;
     private static WeakReference<Activity> sCurrentActivity = new WeakReference<>(null);
+    private static volatile Context sAppContext = null;
     private static WeakReference<AlertDialog> sActiveDialog = new WeakReference<>(null);
     private static String sConfigDir = EngineConfigSchema.GAME_CFG_DIR;
 
@@ -82,6 +88,94 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
         return sBridgeHandler;
     }
 
+    private static Context getBridgeContext() {
+        Context ctx = sAppContext;
+        if (ctx != null) return ctx;
+        Activity act = sCurrentActivity.get();
+        if (act != null) {
+            ctx = act.getApplicationContext();
+            if (ctx != null) {
+                sAppContext = ctx;
+                return ctx;
+            }
+            return act;
+        }
+        try {
+            ctx = (Context) Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
+            if (ctx != null) sAppContext = ctx;
+            return ctx;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static final class OverlayPresetFileData {
+        final long ts;
+        final String activePresetId;
+        final String userPresetsJson;
+        OverlayPresetFileData(long ts, String activePresetId, String userPresetsJson) {
+            this.ts = ts;
+            this.activePresetId = activePresetId;
+            this.userPresetsJson = userPresetsJson;
+        }
+    }
+
+    private static void writeOverlayPresetsFile(String userPresetsJson, String activePresetId, long ts) {
+        try {
+            File dir = new File(sConfigDir);
+            if (!dir.exists()) dir.mkdirs();
+            File tmp = new File(dir, "a8pp_presets_overlay.json.tmp");
+            File dst = new File(dir, "a8pp_presets_overlay.json");
+            JSONObject o = new JSONObject();
+            o.put("ts", ts);
+            o.put("active_preset_id", activePresetId != null ? activePresetId : "");
+            o.put("user_presets", userPresetsJson != null ? userPresetsJson : "[]");
+            byte[] bytes = o.toString().getBytes("UTF-8");
+            FileOutputStream fos = new FileOutputStream(tmp);
+            try {
+                fos.write(bytes);
+                fos.getFD().sync();
+            } finally {
+                fos.close();
+            }
+            if (!tmp.renameTo(dst)) {
+                FileOutputStream fos2 = new FileOutputStream(dst);
+                try {
+                    fos2.write(bytes);
+                } finally {
+                    fos2.close();
+                }
+                tmp.delete();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "writeOverlayPresetsFile warning: " + t.getMessage());
+        }
+    }
+
+    private static OverlayPresetFileData readOverlayPresetsFile() {
+        try {
+            File f = new File(sConfigDir, "a8pp_presets_overlay.json");
+            if (!f.isFile() || !f.canRead() || f.length() <= 0 || f.length() > 512 * 1024) return null;
+            FileInputStream fis = new FileInputStream(f);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            try {
+                while ((n = fis.read(buf)) > 0) bos.write(buf, 0, n);
+            } finally {
+                fis.close();
+            }
+            JSONObject o = new JSONObject(new String(bos.toByteArray(), "UTF-8"));
+            long ts = o.optLong("ts", 0L);
+            String aid = o.optString("active_preset_id", "");
+            String raw = o.optString("user_presets", "");
+            if (ts <= 0L || raw.isEmpty()) return null;
+            return new OverlayPresetFileData(ts, aid, raw);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private static final class BridgeCallTask implements Runnable {
         private final String method;
         private final Bundle extras;
@@ -90,14 +184,23 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
             this.extras = extras;
         }
         @Override public void run() {
-            Activity act = sCurrentActivity.get();
-            if (act == null) return;
-            try {
-                Context ctx = act.getApplicationContext();
-                if (ctx == null) ctx = act;
-                ctx.getContentResolver().call(ConfigBridgeProvider.CONTENT_URI, method, null, extras);
-            } catch (Throwable t) {
-                Log.w(TAG, "Bridge call " + method + " warning: " + t.getMessage());
+            Context ctx = getBridgeContext();
+            if (ctx == null) {
+                Log.w(TAG, "Bridge call " + method + " skipped: no Context");
+                return;
+            }
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                try {
+                    Bundle res = ctx.getContentResolver().call(
+                        ConfigBridgeProvider.CONTENT_URI, method, null, extras);
+                    if (res != null && res.getBoolean("ok", false)) return;
+                    Log.w(TAG, "Bridge call " + method + " attempt " + (attempt + 1) + " returned " + res);
+                } catch (Throwable t) {
+                    Log.w(TAG, "Bridge call " + method + " attempt " + (attempt + 1) + " failed: " + t.getMessage());
+                }
+                if (attempt == 0) {
+                    try { Thread.sleep(120L); } catch (InterruptedException ignored) {}
+                }
             }
         }
     }
@@ -105,6 +208,48 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
     private static final class RefreshBridgeTask implements Runnable {
         @Override public void run() {
             syncPrefsToNative();
+        }
+    }
+
+    private static final class FallbackRestartActivityTask implements Runnable {
+        @Override public void run() {
+            Activity act = sCurrentActivity.get();
+            if (act == null || act.isFinishing() || act.isDestroyed()) return;
+            try {
+                Intent it = new Intent();
+                it.setClassName(EngineConfigSchema.MODULE_PKG, EngineConfigSchema.MODULE_PKG + ".MainActivity");
+                it.putExtra(MainActivity.EXTRA_AUTO_RESTART_GAME, true);
+                it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                act.startActivity(it);
+            } catch (Throwable t) {
+                Log.w(TAG, "Fallback restart launch failed: " + t.getMessage());
+            }
+        }
+    }
+
+    private static final class RestartGameBridgeTask implements Runnable {
+        private final Bundle extras;
+        RestartGameBridgeTask(Bundle extras) { this.extras = extras; }
+        @Override public void run() {
+            boolean handled = false;
+            Context ctx = getBridgeContext();
+            if (ctx != null) {
+                try {
+                    Bundle res = ctx.getContentResolver().call(
+                        ConfigBridgeProvider.CONTENT_URI,
+                        ConfigBridgeProvider.METHOD_RESTART_GAME,
+                        null,
+                        extras);
+                    if (res != null && res.getBoolean(ConfigBridgeProvider.KEY_HANDLED, false)) {
+                        handled = true;
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "Bridge restart_game warning: " + t.getMessage());
+                }
+            }
+            if (!handled) {
+                new Handler(Looper.getMainLooper()).post(new FallbackRestartActivityTask());
+            }
         }
     }
 
@@ -152,11 +297,25 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
         postBridgeEngineSync(values, activePresetId != null ? activePresetId : "", true);
     }
 
-    static void saveOverlayPresets(String userPresetsJson, String activePresetId) {
+    static void saveOverlayPresets(String userPresetsJson, String activePresetId, int[] engineValsOrNull, long ts) {
+        long effTs = (ts > 0L) ? ts : System.currentTimeMillis();
+        // Write durable backup immediately so fast app-switching or ColorOS provider blocks never lose edits
+        writeOverlayPresetsFile(userPresetsJson, activePresetId, effTs);
+        if (sNativeLoaded && engineValsOrNull != null) {
+            try {
+                nativeApplyEngineConfigAndSave(engineValsOrNull);
+            } catch (Throwable ignored) {}
+        }
         Bundle b = new Bundle();
         b.putString(ConfigBridgeProvider.KEY_USER_PRESETS, userPresetsJson != null ? userPresetsJson : "[]");
         if (activePresetId != null) {
             b.putString(ConfigBridgeProvider.KEY_ACTIVE_PRESET_ID, activePresetId);
+        }
+        b.putLong(ConfigBridgeProvider.KEY_PRESETS_TS, effTs);
+        if (engineValsOrNull != null) {
+            int[] copy = new int[engineValsOrNull.length];
+            System.arraycopy(engineValsOrNull, 0, copy, 0, engineValsOrNull.length);
+            b.putIntArray(ConfigBridgeProvider.KEY_ENGINE_VALS, copy);
         }
         getBridgeHandler().post(new BridgeCallTask(ConfigBridgeProvider.METHOD_SET_PRESETS, b));
     }
@@ -253,12 +412,27 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
         getBridgeHandler().post(new BridgeCallTask(ConfigBridgeProvider.METHOD_SET_FREECAM_SPEED, b));
     }
 
+    static void requestRestartGameFromOverlay(int[] values) {
+        if (sNativeLoaded) {
+            try {
+                nativeSetFreeCamEnabled(false);
+                nativeSetTimeFrozen(false);
+                if (values != null) nativeApplyEngineConfigAndSave(values);
+            } catch (Throwable ignored) {}
+        }
+        Bundle b = new Bundle();
+        if (values != null) {
+            int[] copy = new int[values.length];
+            System.arraycopy(values, 0, copy, 0, values.length);
+            b.putIntArray(ConfigBridgeProvider.KEY_ENGINE_VALS, copy);
+        }
+        getBridgeHandler().post(new RestartGameBridgeTask(b));
+    }
+
     private static Bundle queryBridgeGetAll() {
-        Activity act = sCurrentActivity.get();
-        if (act == null) return null;
+        Context ctx = getBridgeContext();
+        if (ctx == null) return null;
         try {
-            Context ctx = act.getApplicationContext();
-            if (ctx == null) ctx = act;
             return ctx.getContentResolver().call(
                 ConfigBridgeProvider.CONTENT_URI,
                 ConfigBridgeProvider.METHOD_GET_ALL,
@@ -275,6 +449,7 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
             int[] values = null;
             String userPresetsJson = "";
             String activePresetId = "";
+            long presetsTs = 0L;
             String langMode = GuiLang.MODE_AUTO;
             float fcSpeed = 35.0f;
             boolean hasFcSpeed = false;
@@ -284,9 +459,11 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
             // 1. Prefer live ContentProvider bridge (always freshest, reflects both App & Overlay edits)
             Bundle b = queryBridgeGetAll();
             if (b != null) {
-                values = b.getIntArray(ConfigBridgeProvider.KEY_ENGINE_VALS);
+                values = EngineConfigSchema.upgradeBridgeValues(
+                    b.getIntArray(ConfigBridgeProvider.KEY_ENGINE_VALS));
                 userPresetsJson = b.getString(ConfigBridgeProvider.KEY_USER_PRESETS, "");
                 activePresetId = b.getString(ConfigBridgeProvider.KEY_ACTIVE_PRESET_ID, "");
+                presetsTs = b.getLong(ConfigBridgeProvider.KEY_PRESETS_TS, 0L);
                 langMode = b.getString(ConfigBridgeProvider.KEY_UI_LANG, GuiLang.MODE_AUTO);
                 if (b.containsKey(ConfigBridgeProvider.KEY_FREECAM_SPEED)) {
                     fcSpeed = b.getFloat(ConfigBridgeProvider.KEY_FREECAM_SPEED, 35.0f);
@@ -316,6 +493,7 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
                 values = EngineConfigSchema.readEngineArray(sXPrefs);
                 userPresetsJson = sXPrefs.getString(UserPresetStore.KEY_USER_PRESETS, "");
                 activePresetId = sXPrefs.getString(UserPresetStore.KEY_ACTIVE_PRESET_ID, "");
+                presetsTs = sXPrefs.getLong(EngineConfigSchema.KEY_PRESETS_TS, 0L);
                 langMode = GuiLang.readMode(sXPrefs);
                 if (sXPrefs.contains(EngineConfigSchema.KEY_FREECAM_SPEED)) {
                     fcSpeed = sXPrefs.getFloat(EngineConfigSchema.KEY_FREECAM_SPEED, 35.0f);
@@ -337,7 +515,18 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
                 setFreeCamSpeedFromOverlay(fcSpeed);
                 ov.syncFreeCamSpeed(fcSpeed);
             }
-            ov.syncPresets(userPresetsJson, activePresetId);
+            OverlayPresetFileData filePresets = readOverlayPresetsFile();
+            if (filePresets != null && filePresets.ts > presetsTs) {
+                userPresetsJson = filePresets.userPresetsJson;
+                activePresetId = filePresets.activePresetId;
+                presetsTs = filePresets.ts;
+                Bundle push = new Bundle();
+                push.putString(ConfigBridgeProvider.KEY_USER_PRESETS, userPresetsJson);
+                push.putString(ConfigBridgeProvider.KEY_ACTIVE_PRESET_ID, activePresetId);
+                push.putLong(ConfigBridgeProvider.KEY_PRESETS_TS, presetsTs);
+                getBridgeHandler().post(new BridgeCallTask(ConfigBridgeProvider.METHOD_SET_PRESETS, push));
+            }
+            ov.syncPresets(userPresetsJson, activePresetId, presetsTs);
             ov.syncEngineVals(values);
 
             boolean overlayOn = (values.length > 68 && values[68] != 0);
@@ -429,6 +618,8 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
             Activity act = (Activity) param.thisObject;
             if (act != null && !act.isFinishing() && !act.isDestroyed()) {
                 sCurrentActivity = new WeakReference<>(act);
+                Context appCtx = act.getApplicationContext();
+                if (appCtx != null) sAppContext = appCtx;
                 ensureControlReceivers(act);
                 File ext = act.getExternalFilesDir(null);
                 if (ext != null) {
@@ -476,6 +667,8 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
             if (param.thisObject instanceof Activity) {
                 Activity act = (Activity) param.thisObject;
                 sCurrentActivity = new WeakReference<>(act);
+                Context appCtx = act.getApplicationContext();
+                if (appCtx != null) sAppContext = appCtx;
                 ensureControlReceivers(act);
             }
             if (!sEngineHooked && param.thisObject != null) {

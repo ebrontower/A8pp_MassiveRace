@@ -132,6 +132,42 @@ a8relay a8_infect_spread, 6
 a8relay a8_gm_tail, 7
 .purgem a8relay
 
+// Ultra-lightweight loop-head skip relay for GameModeBase::Update (0x00A42ED4).
+// At 0xA42ED4 zero caller-saved registers are live; callee-saved regs (x19..x27, d9)
+// are preserved automatically by AAPCS64 C++ helper gm_loop_head_decide.
+.balign 16
+.hidden a8_gm_head
+.global a8_gm_head
+a8_gm_head:
+    ldr x23, [x25]
+    mov x0, x19
+    mov x1, x23
+    mov w2, w20
+    mov x3, x25 // slot in GameModeBase +0xb8..+0xc0, valid only inside this loop
+    ldr x16, 1f
+    blr x16
+    br  x0
+1:  .quad 0
+.hidden a8_gm_head_end
+.global a8_gm_head_end
+a8_gm_head_end:
+
+// Replaces BL 14b9bdc at 14a4288. x0/x1/x2 already hold the sort
+// arguments. Native x19 and the original saved LR survive the helper.
+// x0 returns either the native writeback or the native epilogue.
+.balign 16
+.hidden a8_tp_sort
+.global a8_tp_sort
+a8_tp_sort:
+    mov x3, x19
+    ldr x16, 1f
+    blr x16
+    br x0
+1:  .quad 0
+.hidden a8_tp_sort_end
+.global a8_tp_sort_end
+a8_tp_sort_end:
+
 // Both texture budget calls use x8. BL to this relay supplies the original LR.
 .balign 4
 .hidden a8_texture_size
@@ -164,6 +200,8 @@ extern const uint8_t a8_hud_ready[], a8_hud_ready_end[];
 extern const uint8_t a8_phys[], a8_phys_end[];
 extern const uint8_t a8_infect_spread[], a8_infect_spread_end[];
 extern const uint8_t a8_gm_tail[], a8_gm_tail_end[];
+extern const uint8_t a8_gm_head[], a8_gm_head_end[];
+extern const uint8_t a8_tp_sort[], a8_tp_sort_end[];
 }
 
 namespace a8hook {

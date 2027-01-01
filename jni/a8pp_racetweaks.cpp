@@ -482,7 +482,7 @@ static void try_install_hooks() {
                         (int)eng.carRender, (int)eng.carLod, (int)eng.carXform, (int)eng.wheels, (int)eng.setup,
                         (int)eng.guard, (int)eng.bike, (int)eng.dirThrot, (int)eng.elimMs, (int)eng.traffic,
                         (int)eng.hudFix, (int)eng.blinkCap);
-                fprintf(f, "freecam: all=%d top=%d gui=%d frust=%d pvs=%d visZ=%d cull=%d lod=%d pfx=%d oil=%d lut=%d wrkFx=%d\n", (int)fch.allHud, (int)fch.topHud, (int)fch.guiHud, (int)fch.frustum, (int)fch.pvsUpd, (int)fch.visZone, (int)fch.sceneCull, (int)fch.modelLod, (int)fch.postFx, (int)fch.screenOil, (int)fch.lutLayer, (int)fch.wreckFx);
+                fprintf(f, "freecam: all=%d top=%d gui=%d stunt=%d frust=%d pvs=%d visZ=%d cull=%d lod=%d pfx=%d oil=%d lut=%d wrkFx=%d\n", (int)fch.allHud, (int)fch.topHud, (int)fch.guiHud, (int)fch.stuntHud, (int)fch.frustum, (int)fch.pvsUpd, (int)fch.visZone, (int)fch.sceneCull, (int)fch.modelLod, (int)fch.postFx, (int)fch.screenOil, (int)fch.lutLayer, (int)fch.wreckFx);
                 fprintf(f, "cheat: wreck=%d td=%d col=%d nitro=%d nTrq=%d wheel=%d spd=%d grav=%d skipCin=%d skipCd=%d\n",
                         (int)cht.setWrecked, (int)cht.applyTakedown, (int)cht.onCollision,
                         (int)cht.nitroUpdate, (int)cht.nitroTorque, (int)cht.wheelForces,

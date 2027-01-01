@@ -125,6 +125,7 @@ public final class InGameOverlay {
     private final UserPresetStore.BuiltinPreset[] mBuiltins = UserPresetStore.getBuiltinPresets();
     private final List<UserPresetStore.UserPreset> mUserPresets = new ArrayList<>();
     private String mActivePresetId = "";
+    private long mPresetsTs = 0L;
 
     private float mMoveFwd = 0f;
     private float mMoveRight = 0f;
@@ -587,8 +588,8 @@ public final class InGameOverlay {
         sMain.post(new SyncSpeedTask(this, speedMps));
     }
 
-    public void syncPresets(final String userPresetsJson, final String activePresetId) {
-        sMain.post(new SyncPresetsTask(this, userPresetsJson, activePresetId));
+    public void syncPresets(final String userPresetsJson, final String activePresetId, final long ts) {
+        sMain.post(new SyncPresetsTask(this, userPresetsJson, activePresetId, ts));
     }
 
     public void setEnabled(final Activity act, final boolean enabled) {
@@ -643,10 +644,15 @@ public final class InGameOverlay {
         private final InGameOverlay ov;
         private final String json;
         private final String activeId;
-        SyncPresetsTask(InGameOverlay ov, String json, String activeId) {
-            this.ov = ov; this.json = json; this.activeId = activeId;
+        private final long ts;
+        SyncPresetsTask(InGameOverlay ov, String json, String activeId, long ts) {
+            this.ov = ov; this.json = json; this.activeId = activeId; this.ts = ts;
         }
         @Override public void run() {
+            if (ov.mPresetsTs > 0L && ts < ov.mPresetsTs) {
+                return; // Ignore stale async snapshot older than local overlay preset edit
+            }
+            if (ts > ov.mPresetsTs) ov.mPresetsTs = ts;
             ov.mUserPresets.clear();
             ov.mUserPresets.addAll(UserPresetStore.parseJson(json));
             ov.mActivePresetId = (activeId != null) ? activeId : "";
@@ -824,7 +830,7 @@ public final class InGameOverlay {
 
     private static final class PanelActionClick implements View.OnClickListener {
         private final InGameOverlay ov;
-        private final int op; // 1=freeze, 2=freecam, 3=close panel, 4=exit freecam, 5=cinema
+        private final int op; // 1=freeze, 2=freecam, 3=close panel, 4=exit freecam, 5=cinema, 6=restart game
         PanelActionClick(InGameOverlay ov, int op) { this.ov = ov; this.op = op; }
         @Override public void onClick(View v) {
             if (op == 1) ov.toggleTimeFreezeInternal();
@@ -832,6 +838,15 @@ public final class InGameOverlay {
             else if (op == 3) ov.setPanelOpenInternal(false);
             else if (op == 4) ov.disableFreeCamInternal();
             else if (op == 5) ov.toggleCinemaModeInternal(ov.mVals[71] == 0);
+            else if (op == 6) ov.confirmRestartGameInternal();
+        }
+    }
+
+    private static final class RestartGameConfirmOk implements DialogInterface.OnClickListener {
+        private final InGameOverlay ov;
+        RestartGameConfirmOk(InGameOverlay ov) { this.ov = ov; }
+        @Override public void onClick(DialogInterface dialog, int which) {
+            ov.performRestartGameInternal();
         }
     }
 
@@ -970,7 +985,7 @@ public final class InGameOverlay {
                 ov.mActivePresetId = created.id;
             }
             ov.mUserPresets.add(created);
-            ov.savePresetsToBridge();
+            ov.savePresetsToBridge(false);
             ov.rebuildCategoryRows();
             ov.showToast(ov.tr("已保存预设「" + name + "」", "Saved \"" + name + "\""));
         }
@@ -988,7 +1003,7 @@ public final class InGameOverlay {
             System.arraycopy(ov.mVals, 0, p.engineVals, 0, Math.min(ov.mVals.length, p.engineVals.length));
             p.updatedAt = System.currentTimeMillis();
             ov.mActivePresetId = p.id;
-            ov.savePresetsToBridge();
+            ov.savePresetsToBridge(true);
             ov.rebuildCategoryRows();
             ov.showToast(ov.tr("已覆盖预设「" + p.name + "」", "Updated \"" + p.name + "\""));
         }
@@ -1008,7 +1023,7 @@ public final class InGameOverlay {
             if (p == null) return;
             p.name = name;
             p.updatedAt = System.currentTimeMillis();
-            ov.savePresetsToBridge();
+            ov.savePresetsToBridge(false);
             ov.rebuildCategoryRows();
             ov.showToast(ov.tr("已重命名为「" + name + "」", "Renamed to \"" + name + "\""));
         }
@@ -1031,7 +1046,7 @@ public final class InGameOverlay {
             }
             if (removed != null) {
                 if (presetId.equals(ov.mActivePresetId)) ov.mActivePresetId = "";
-                ov.savePresetsToBridge();
+                ov.savePresetsToBridge(false);
                 ov.rebuildCategoryRows();
                 ov.showToast(ov.tr("已删除预设「" + removed + "」", "Deleted \"" + removed + "\""));
             }
@@ -1142,8 +1157,13 @@ public final class InGameOverlay {
         RaceTweaksHook.applyOverlayEngineVals(mVals, syncBridgeImmediate);
     }
 
-    private void savePresetsToBridge() {
-        RaceTweaksHook.saveOverlayPresets(UserPresetStore.toJson(mUserPresets), mActivePresetId);
+    private void savePresetsToBridge(boolean includeEngineVals) {
+        mPresetsTs = Math.max(System.currentTimeMillis(), mPresetsTs + 1L);
+        RaceTweaksHook.saveOverlayPresets(
+            UserPresetStore.toJson(mUserPresets),
+            mActivePresetId,
+            includeEngineVals ? mVals : null,
+            mPresetsTs);
     }
 
     private void pushMoveState() {
@@ -1364,6 +1384,24 @@ public final class InGameOverlay {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         mPanel.addView(sv, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // Pinned bottom bar: Restart Game button
+        TextView restartBtn = new TextView(act);
+        restartBtn.setText(tr("\u26A1 重启游戏", "\u26A1 Restart Game"));
+        restartBtn.setGravity(Gravity.CENTER);
+        restartBtn.setTextColor(Color.WHITE);
+        restartBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        restartBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        GradientDrawable restartBg = new GradientDrawable(
+            GradientDrawable.Orientation.LEFT_RIGHT, new int[]{0xFFFF5E1A, 0xFFD92B04});
+        restartBg.setCornerRadius(dp(8));
+        restartBtn.setBackground(restartBg);
+        restartBtn.setPadding(dp(10), dp(7), dp(10), dp(7));
+        restartBtn.setOnClickListener(new PanelActionClick(this, 6));
+        LinearLayout.LayoutParams rbLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rbLp.topMargin = dp(6);
+        mPanel.addView(restartBtn, rbLp);
 
         updateTabStyles();
         rebuildCategoryRows();
@@ -1912,6 +1950,29 @@ public final class InGameOverlay {
         }
         dlg.show();
         et.requestFocus();
+    }
+
+    private void confirmRestartGameInternal() {
+        Activity act = mActRef.get();
+        if (act == null || act.isFinishing() || act.isDestroyed()) return;
+        AlertDialog.Builder b = new AlertDialog.Builder(act, android.R.style.Theme_DeviceDefault_Dialog_Alert);
+        b.setTitle(tr("重启游戏", "Restart Game"));
+        b.setMessage(tr(
+            "确定立即强退并重新启动游戏吗？当前比赛进度将不会保留。",
+            "Force-stop and relaunch Asphalt 8++ now? Current race progress will be lost."));
+        b.setPositiveButton(tr("立即重启", "Restart"), new RestartGameConfirmOk(this));
+        b.setNegativeButton(tr("取消", "Cancel"), null);
+        b.show();
+    }
+
+    private void performRestartGameInternal() {
+        mPanelOpen = false;
+        mFreeCamActive = false;
+        mTimeFrozen = false;
+        mMoveFwd = mMoveRight = mMoveUp = 0f;
+        applyVisibilityStates();
+        showToast(tr("正在重启游戏...", "Restarting game..."));
+        RaceTweaksHook.requestRestartGameFromOverlay(mVals);
     }
 
     private void toggleStealthHiddenInternal() {

@@ -161,12 +161,12 @@ public final class UserPresetStore {
         epic[47] = 3;
 
         int[] max = defaultEngineVals();
-        max[0]  = 2048;
+        max[0]  = 4096;
         max[1]  = 0;
-        max[2]  = 2048;
-        max[3]  = 2000;
+        max[2]  = 4096;
+        max[3]  = 3000;
         max[4]  = 0;
-        max[5]  = 2000;
+        max[5]  = 3000;
         max[56] = 1;
         max[57] = 40;
         max[9]  = 4;
@@ -295,7 +295,7 @@ public final class UserPresetStore {
         p.id = "u_" + System.currentTimeMillis() + "_" + (int) (Math.random() * 10000);
         p.name = name;
         p.includeRace = includeRace;
-        p.engineVals = new int[EngineConfigSchema.ENGINE_PARAM_COUNT];
+        // Keep constructor defaults for fields missing in older snapshots.
         System.arraycopy(engineVals, 0, p.engineVals, 0, Math.min(engineVals.length, p.engineVals.length));
         p.raceRacers = racers;
         p.raceLaps = laps;

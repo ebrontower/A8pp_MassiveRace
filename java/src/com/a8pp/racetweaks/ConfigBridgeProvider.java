@@ -28,10 +28,13 @@ public final class ConfigBridgeProvider extends ContentProvider {
     public static final String METHOD_SET_PRESETS     = "set_presets";
     public static final String METHOD_SET_TIME_FROZEN   = "set_time_frozen";
     public static final String METHOD_SET_FREECAM_SPEED = "set_freecam_speed";
+    public static final String METHOD_RESTART_GAME      = "restart_game";
+    public static final String KEY_HANDLED              = "handled";
 
     public static final String KEY_ENGINE_VALS      = "engine_vals";
     public static final String KEY_USER_PRESETS     = "user_presets";
     public static final String KEY_ACTIVE_PRESET_ID = "active_preset_id";
+    public static final String KEY_PRESETS_TS       = "presets_ts";
     public static final String KEY_UI_LANG          = "ui_lang";
     public static final String KEY_TIME_FROZEN      = "time_frozen";
     public static final String KEY_FREECAM_SPEED    = "freecam_speed_mps";
@@ -53,6 +56,50 @@ public final class ConfigBridgeProvider extends ContentProvider {
         Runnable r = sLiveListener.get();
         if (r != null) {
             sMain.post(r);
+        }
+    }
+
+    private static int runSuCommand(String cmd) {
+        Process p = null;
+        try {
+            p = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
+            return p.waitFor();
+        } catch (Throwable t) {
+            return -1;
+        } finally {
+            if (p != null) p.destroy();
+        }
+    }
+
+    private static final class RootRestartGameTask implements Runnable {
+        private final int[] engineVals;
+        RootRestartGameTask(int[] engineVals) {
+            this.engineVals = engineVals;
+        }
+        @Override
+        public void run() {
+            try {
+                Thread.sleep(120L);
+            } catch (InterruptedException ignored) {}
+            if (engineVals != null && engineVals.length > 0) {
+                String engText = EngineConfigSchema.buildEngineCfgText(engineVals);
+                String syncCmd = "mkdir -p " + EngineConfigSchema.GAME_CFG_DIR
+                    + " && cat <<'A8ENG_EOF' > " + EngineConfigSchema.GAME_ENGINE_CFG + "\n"
+                    + engText + "A8ENG_EOF\n"
+                    + "chmod 666 " + EngineConfigSchema.GAME_ENGINE_CFG + " 2>/dev/null || true";
+                runSuCommand(syncCmd);
+            }
+            runSuCommand("am force-stop " + EngineConfigSchema.TARGET_PKG);
+            try {
+                Thread.sleep(260L);
+            } catch (InterruptedException ignored) {}
+            int rc = runSuCommand(
+                "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n "
+                + EngineConfigSchema.TARGET_ACTIVITY);
+            if (rc != 0) {
+                runSuCommand("monkey -p " + EngineConfigSchema.TARGET_PKG
+                    + " -c android.intent.category.LAUNCHER 1");
+            }
         }
     }
 
@@ -82,6 +129,7 @@ public final class ConfigBridgeProvider extends ContentProvider {
             out.putIntArray(KEY_ENGINE_VALS, EngineConfigSchema.readEngineArray(prefs));
             out.putString(KEY_USER_PRESETS, prefs.getString(UserPresetStore.KEY_USER_PRESETS, ""));
             out.putString(KEY_ACTIVE_PRESET_ID, prefs.getString(UserPresetStore.KEY_ACTIVE_PRESET_ID, ""));
+            out.putLong(KEY_PRESETS_TS, prefs.getLong(EngineConfigSchema.KEY_PRESETS_TS, 0L));
             out.putString(KEY_UI_LANG, GuiLang.readMode(prefs));
             out.putBoolean(KEY_TIME_FROZEN, prefs.getBoolean(EngineConfigSchema.KEY_TIME_FROZEN, false));
             out.putFloat(KEY_FREECAM_SPEED, prefs.getFloat(EngineConfigSchema.KEY_FREECAM_SPEED, 35.0f));
@@ -121,17 +169,38 @@ public final class ConfigBridgeProvider extends ContentProvider {
         }
 
         if (METHOD_SET_PRESETS.equals(method) && extras != null) {
-            SharedPreferences.Editor ed = prefs.edit();
-            if (extras.containsKey(KEY_USER_PRESETS)) {
-                String raw = extras.getString(KEY_USER_PRESETS, "");
-                ed.putString(UserPresetStore.KEY_USER_PRESETS, raw != null ? raw : "");
+            long curTs = prefs.getLong(EngineConfigSchema.KEY_PRESETS_TS, 0L);
+            long inTs = extras.getLong(KEY_PRESETS_TS, 0L);
+            if (inTs <= 0L) {
+                inTs = Math.max(System.currentTimeMillis(), curTs + 1L);
             }
-            if (extras.containsKey(KEY_ACTIVE_PRESET_ID)) {
-                String pid = extras.getString(KEY_ACTIVE_PRESET_ID, "");
-                ed.putString(UserPresetStore.KEY_ACTIVE_PRESET_ID, pid != null ? pid : "");
+            if (inTs >= curTs) {
+                SharedPreferences.Editor ed = prefs.edit();
+                if (extras.containsKey(KEY_USER_PRESETS)) {
+                    String raw = extras.getString(KEY_USER_PRESETS, "");
+                    ed.putString(UserPresetStore.KEY_USER_PRESETS, raw != null ? raw : "");
+                }
+                if (extras.containsKey(KEY_ACTIVE_PRESET_ID)) {
+                    String pid = extras.getString(KEY_ACTIVE_PRESET_ID, "");
+                    ed.putString(UserPresetStore.KEY_ACTIVE_PRESET_ID, pid != null ? pid : "");
+                }
+                int[] vals = extras.getIntArray(KEY_ENGINE_VALS);
+                if (vals != null && vals.length > 0) {
+                    for (int i = 0; i < EngineConfigSchema.PARAMS.length; ++i) {
+                        EngineConfigSchema.ParamDef def = EngineConfigSchema.PARAMS[i];
+                        if (def.index < vals.length) {
+                            int v = vals[def.index];
+                            if (v < def.minVal) v = def.minVal;
+                            if (v > def.maxVal) v = def.maxVal;
+                            if (def.isBool) ed.putBoolean(def.key, v != 0);
+                            else ed.putInt(def.key, v);
+                        }
+                    }
+                }
+                ed.putLong(EngineConfigSchema.KEY_PRESETS_TS, inTs);
+                ed.commit();
+                notifyLiveListener();
             }
-            ed.commit();
-            notifyLiveListener();
             Bundle ok = new Bundle();
             ok.putBoolean("ok", true);
             return ok;
@@ -155,6 +224,49 @@ public final class ConfigBridgeProvider extends ContentProvider {
             Bundle ok = new Bundle();
             ok.putBoolean("ok", true);
             return ok;
+        }
+
+        if (METHOD_RESTART_GAME.equals(method)) {
+            int[] vals = (extras != null) ? extras.getIntArray(KEY_ENGINE_VALS) : null;
+            int[] savedVals = EngineConfigSchema.readEngineArray(prefs);
+            SharedPreferences.Editor ed = prefs.edit();
+            if (vals != null && vals.length > 0) {
+                for (int i = 0; i < EngineConfigSchema.PARAMS.length; ++i) {
+                    EngineConfigSchema.ParamDef def = EngineConfigSchema.PARAMS[i];
+                    if (def.index < vals.length) {
+                        int v = vals[def.index];
+                        if (v < def.minVal) v = def.minVal;
+                        if (v > def.maxVal) v = def.maxVal;
+                        savedVals[def.index] = v;
+                        if (def.isBool) ed.putBoolean(def.key, v != 0);
+                        else ed.putInt(def.key, v);
+                    }
+                }
+            }
+            StringBuilder eb = new StringBuilder(256);
+            for (int i = 0; i < savedVals.length; ++i) {
+                if (i > 0) eb.append(',');
+                eb.append(savedVals[i]);
+            }
+            String rb = prefs.getInt(EngineConfigSchema.KEY_RACE_RACERS, 0) + ","
+                + prefs.getInt(EngineConfigSchema.KEY_RACE_LAPS, 0) + ","
+                + prefs.getInt(EngineConfigSchema.KEY_RACE_ELIM_MS, 0) + ","
+                + prefs.getInt(EngineConfigSchema.KEY_RACE_KD, 0) + ","
+                + prefs.getInt(EngineConfigSchema.KEY_RACE_TRAFFIC, 0);
+            ed.putBoolean(EngineConfigSchema.KEY_TIME_FROZEN, false);
+            ed.putString(EngineConfigSchema.KEY_BASELINE_ENGINE, eb.toString());
+            ed.putString(EngineConfigSchema.KEY_BASELINE_RACE, rb);
+            ed.commit();
+            notifyLiveListener();
+
+            boolean rootOk = (runSuCommand("id") == 0);
+            if (rootOk) {
+                new Thread(new RootRestartGameTask(savedVals)).start();
+            }
+            Bundle res = new Bundle();
+            res.putBoolean("ok", true);
+            res.putBoolean(KEY_HANDLED, rootOk);
+            return res;
         }
 
         return null;

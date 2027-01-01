@@ -107,7 +107,8 @@ static inline void* game_op_new(size_t sz) {
 // ============================================================================
 // Dynamic Multi-Digit Golden Rank Sprite Cache (per active SpriteBase*)
 // ============================================================================
-static constexpr int RANK_CACHE_CAP = 4096; // power of 2
+static constexpr int MAX_HUD_RACERS = 16384 + 64;
+static constexpr int RANK_CACHE_CAP = 32768; // power of 2
 struct RankCacheEntry {
     int32_t  rank;
     uint32_t movieIdx;
@@ -446,7 +447,22 @@ struct MarkerFrame {
     unsigned elapsed, draws, passes, bypass;
 };
 static MarkerFrame markers;
-static void reset_markers() { markers = {}; g_dynamic = g_failed = 0; }
+// Only the GT touches the HUD list. Never retain a borrowed item or ray
+// pointer across ticks. The native shared_ptr reset at 433f2c clears BOTH
+// words and releases ownership, exactly as a68d10..a68d34 does.
+static bool (*pause_flying)();
+static bool suspended;
+static unsigned pending_rays;
+// Only opaque identities. We always re-resolve the slot on the current
+// list and compare the handle before accessing a completed result.
+struct PendingHudRay { unsigned index; uintptr_t identity; };
+static PendingHudRay old_rays[MAX_HUD_RACERS];
+static void reset_markers() {
+    markers = {};
+    suspended = false;
+    pending_rays = 0;
+    g_dynamic = g_failed = 0;
+}
 
 static void hook_DrawTransform(void* context, const void* matrix) {
     // a641bc sets the final 4x4 billboard transform immediately before widget->Draw.
@@ -506,9 +522,54 @@ static HudList hud_list(void* gmr) {
     auto* p = (char*)gmr;
     auto b = *(uintptr_t*)(p + 0x6e8), e = *(uintptr_t*)(p + 0x6f0);
     auto r = *(uintptr_t*)(p + 0xa4d8), end = *(uintptr_t*)(p + 0xa4e0);
-    if (!b || !r || e <= b || (e-b)%8 || (e-b)/8 > 4096 || end < r ||
+    if (!b || !r || e <= b || (e-b)%8 || (e-b)/8 > MAX_HUD_RACERS || end < r ||
         end-r != (e-b)/8 * 0x38) return {};
     return {(char**)b, r, (unsigned)((e-b)/8)};
+}
+
+// Walk once on entry. Retry only while an old query is still in flight.
+// On resume, expire the timers once and invalidate pre-FreeCam visibility.
+static void drain_flying(void* gmr, bool refresh, bool retry = false) {
+    auto list = hud_list(gmr);
+    if (!list.size) return;
+    const unsigned limit = retry ? pending_rays : list.size;
+    pending_rays = 0;
+    const uint32_t interval = *(uint32_t*)((char*)gmr + 0x6d8);
+    for (unsigned k = 0; k < limit; ++k) {
+        unsigned i = retry ? old_rays[k].index : k;
+        if (i >= list.size) continue;
+        char* it = list.items[i];
+        if (!it || *(char**)(list.record(i)+8) != it) continue;
+        if (refresh) {
+            it[0x20] = it[0x2c] = 0;
+            *(uint32_t*)(it+0x1c) = interval;
+        }
+        auto* ray = *(char**)(it+0x38);
+        if (!ray || (retry && (uintptr_t)ray != old_rays[k].identity)) continue;
+        if (__atomic_load_n((int32_t*)(ray+0x28), __ATOMIC_ACQUIRE) >= 1) {
+            ((void(*)(void*))(g_base+0x433f2c))(it+0x38);
+            it[0x20] = 0;
+        } else old_rays[pending_rays++] = {i, (uintptr_t)ray};
+    }
+}
+
+static bool skip_flying(void* gmr) {
+    if (!gmr || !pause_flying) return false;
+    if (markers.gmr != gmr) {
+        reset_markers();
+        markers.gmr = gmr;
+    }
+    if (!pause_flying()) {
+        if (suspended) {
+            suspended = false;
+            drain_flying(gmr, true);
+        }
+        return false;
+    }
+    markers.n = 0;
+    if (!suspended) drain_flying(gmr, false);
+    suspended = true;
+    return true;
 }
 
 // Records move when the vector grows. Keep only stable identities and the
@@ -520,13 +581,13 @@ struct PendingWidget {
     void* racer;
     uint32_t mode, special, info;
 };
-static PendingWidget pending[8192];
+static PendingWidget pending[32768];
 static unsigned deferred, materialized;
 static bool can_defer;
 static PendingWidget* widget_entry(void* item, bool insert) {
     unsigned h = unsigned((uintptr_t)item >> 4) * 2654435761u;
     for (unsigned i = 0; i < 32; ++i) {
-        auto& p = pending[(h+i)&8191];
+        auto& p = pending[(h+i)&32767];
         if (p.item == item) return &p;
         if (!p.item) return insert ? &p : nullptr;
     }
@@ -576,7 +637,7 @@ static unsigned draw_ready(void* gmr, size_t index, char* it) {
 // a68b88 copies the native four-car visual budget into +2c. Substitute
 // only during DrawFlyingHUD. Keep the native async ray and timer intact.
 static void hook_DrawFlying(void* gmr) {
-    if (a8fc::is_freecam_enabled()) return;
+    if (a8fc::is_freecam_enabled() || (gmr == markers.gmr && suspended)) return;
     if (!gmr || gmr != markers.gmr || !markers.n) return orig_DrawFlying(gmr);
     ++markers.passes;
     auto list = hud_list(gmr);
@@ -613,14 +674,18 @@ static void hook_UpdateHudVis(void* gmr, uint32_t dt) {
         markers.gmr = gmr;
     }
     markers.n = 0;
+    bool skip = skip_flying(gmr);
+    if (pending_rays) drain_flying(gmr, false, true);
+    if (skip) return;
     int max_hud = ecfg_snapshot().max_hud_markers;
     if (max_hud < 0) max_hud = 0;
     if (max_hud > MAX_HUD_VISIBLE_CAP) max_hud = MAX_HUD_VISIBLE_CAP;
     if (!gmr || !g_large_race || !g_large_race() || !g_hud_car_visible)
         return orig_UpdateHudVis(gmr, dt);
     auto list = hud_list(gmr);
+    static char flags[MAX_HUD_RACERS];
+    static bool chosen[MAX_HUD_RACERS];
     if (max_hud == 0) {
-        char flags[4096];
         for (unsigned i = 0; i < list.size; ++i) {
             flags[i] = list.items[i] ? list.items[i][0x29] : 0;
             if (list.items[i]) list.items[i][0x29] = 0;
@@ -642,8 +707,7 @@ static void hook_UpdateHudVis(void* gmr, uint32_t dt) {
     if (!ref) return orig_UpdateHudVis(gmr, dt);
 
     unsigned f29=0, f2c=0, f21=0, f20=0, visible=0, widgets=0, bit3=0, rays=0;
-    char flags[4096];
-    bool chosen[4096]{};
+    memset(chosen, 0, list.size * sizeof(bool));
     auto* best = markers.best;
     int& n = markers.n;
     for (unsigned i = 0; i < list.size; ++i) {

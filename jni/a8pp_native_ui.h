@@ -609,7 +609,7 @@ static void cb_edit(void* arg) {
     else if (id == PARAM_TRAFFIC) cur = c.traffic;
     const char* hint = (id == PARAM_ELIM_SEC)
         ? "Enter seconds (0 = Default; decimals ok, e.g. 0.1, 0.333, 0.5, 30)"
-        : "Enter any number (0 = Default; e.g. 1024 or 2048)";
+        : "Enter any number (0 = Default; e.g. 1024, 2048, 4096, 10000)";
     jni_show_number_prompt(g_session_id, id, PARAM_TITLES[id], cur, hint);
 }
 
