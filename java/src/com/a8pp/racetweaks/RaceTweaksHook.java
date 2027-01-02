@@ -80,6 +80,7 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
     private static native void nativeSetRangePreview(int paramIndex, boolean dragging);
     private static native void nativeSetUiLang(boolean isEn);
     private static native boolean nativeIsInRace();
+    private static native boolean nativeIsGamePaused();
     private static native boolean nativeIsSinglePlayerAllowed();
 
     private static synchronized Handler getBridgeHandler() {
@@ -390,6 +391,21 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
         }
     }
 
+    static boolean isGamePausedNative() {
+        if (!sNativeLoaded) return false;
+        try {
+            return nativeIsGamePaused();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    // Called from native a8pp_freecam.h when FreeCam/TimeFreeze is cleared natively
+    @SuppressWarnings("unused")
+    public static void onNativeFreeCamStateChanged(boolean freecam, boolean timeFrozen) {
+        InGameOverlay.get().syncFreeCamAndFreezeFromNative(freecam, timeFrozen);
+    }
+
     static boolean isSinglePlayerAllowedNative() {
         if (!sNativeLoaded) return false;
         try {
@@ -692,6 +708,7 @@ public final class RaceTweaksHook implements IXposedHookZygoteInit, IXposedHookL
         @Override
         protected void beforeHookedMethod(MethodHookParam param) {
             Activity act = (Activity) param.thisObject;
+            InGameOverlay.get().onActivityPaused(act);
             Activity cur = sCurrentActivity.get();
             if (act != null && act == cur) {
                 sCurrentActivity = new WeakReference<>(null);

@@ -53,6 +53,7 @@ static JavaVM*   g_jvm = nullptr;
 static jclass    g_hook_cls = nullptr;
 static jmethodID g_mid_show_prompt = nullptr;
 static jmethodID g_mid_popup_cfg_changed = nullptr;
+static jmethodID g_mid_freecam_state_changed = nullptr;
 static pthread_mutex_t g_hook_mu = PTHREAD_MUTEX_INITIALIZER;
 
 // ============================================================================
@@ -162,6 +163,21 @@ void jni_on_popup_config_changed(int32_t racers, int32_t laps, int32_t elim_ms, 
     env->CallStaticVoidMethod(g_hook_cls, g_mid_popup_cfg_changed,
                               (jint)racers, (jint)laps, (jint)elim_ms,
                               (jint)knockdown, (jint)traffic, (jint)no_ai_bikes);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (attached) g_jvm->DetachCurrentThread();
+}
+
+void jni_on_freecam_state_changed(bool freecam_enabled, bool time_frozen) {
+    if (!g_jvm || !g_hook_cls || !g_mid_freecam_state_changed) return;
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    if (g_jvm->GetEnv((void**)&env, JNI_VERSION_1_6) != JNI_OK || !env) {
+        if (g_jvm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return;
+        attached = true;
+    }
+    env->CallStaticVoidMethod(g_hook_cls, g_mid_freecam_state_changed,
+                              freecam_enabled ? JNI_TRUE : JNI_FALSE,
+                              time_frozen ? JNI_TRUE : JNI_FALSE);
     if (env->ExceptionCheck()) env->ExceptionClear();
     if (attached) g_jvm->DetachCurrentThread();
 }
@@ -448,6 +464,7 @@ static void try_install_hooks() {
     bool okHud = a8hud::install_all(r.base);
     a8eng::EngineHookStatus eng = a8eng::install_all(r.base);
     a8cheat::CheatHookStatus cht = a8cheat::install_all(r.base);
+    a8fc::g_on_state_changed = jni_on_freecam_state_changed;
     a8fc::FreeCamHookStatus fch = a8fc::install_hooks(r.base);
     bool board = a8board::install_all(r.base);
     LOGI("Scoped leaderboard installed=%d", (int)board);
@@ -498,7 +515,7 @@ static void try_install_hooks() {
                         (int)eng.carRender, (int)eng.carLod, (int)eng.carXform, (int)eng.wheels, (int)eng.setup,
                         (int)eng.guard, (int)eng.bike, (int)eng.dirThrot, (int)eng.elimMs, (int)eng.traffic,
                         (int)eng.hudFix, (int)eng.blinkCap);
-                fprintf(f, "freecam: all=%d top=%d gui=%d stunt=%d frust=%d pvs=%d visZ=%d cull=%d lod=%d pfx=%d oil=%d lut=%d wrkFx=%d\n", (int)fch.allHud, (int)fch.topHud, (int)fch.guiHud, (int)fch.stuntHud, (int)fch.frustum, (int)fch.pvsUpd, (int)fch.visZone, (int)fch.sceneCull, (int)fch.modelLod, (int)fch.postFx, (int)fch.screenOil, (int)fch.lutLayer, (int)fch.wreckFx);
+                fprintf(f, "freecam: all=%d pause=%d appSusp=%d top=%d gui=%d stunt=%d frust=%d pvs=%d visZ=%d cull=%d lod=%d pfx=%d oil=%d lut=%d wrkFx=%d\n", (int)fch.allHud, (int)fch.hudPause, (int)fch.appSusp, (int)fch.topHud, (int)fch.guiHud, (int)fch.stuntHud, (int)fch.frustum, (int)fch.pvsUpd, (int)fch.visZone, (int)fch.sceneCull, (int)fch.modelLod, (int)fch.postFx, (int)fch.screenOil, (int)fch.lutLayer, (int)fch.wreckFx);
                 fprintf(f, "cheat: wreck=%d td=%d col=%d nitro=%d nTrq=%d wheel=%d spd=%d grav=%d skipCin=%d skipCd=%d\n",
                         (int)cht.setWrecked, (int)cht.applyTakedown, (int)cht.onCollision,
                         (int)cht.nitroUpdate, (int)cht.nitroTorque, (int)cht.wheelForces,
@@ -544,6 +561,8 @@ Java_com_a8pp_racetweaks_RaceTweaksHook_nativeInit(JNIEnv* env, jclass cls, jstr
             g_hook_cls, "showNumberPrompt", "(JILjava/lang/String;JLjava/lang/String;)V");
         g_mid_popup_cfg_changed = env->GetStaticMethodID(
             g_hook_cls, "onPopupConfigChanged", "(IIIIII)V");
+        g_mid_freecam_state_changed = env->GetStaticMethodID(
+            g_hook_cls, "onNativeFreeCamStateChanged", "(ZZ)V");
     }
     if (jCfgDir) {
         const char* s = env->GetStringUTFChars(jCfgDir, nullptr);
@@ -683,6 +702,11 @@ Java_com_a8pp_racetweaks_RaceTweaksHook_nativeSetUiLang(JNIEnv*, jclass, jboolea
 JNIEXPORT jboolean JNICALL
 Java_com_a8pp_racetweaks_RaceTweaksHook_nativeIsInRace(JNIEnv*, jclass) {
     return a8fc::is_in_race_scene() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_a8pp_racetweaks_RaceTweaksHook_nativeIsGamePaused(JNIEnv*, jclass) {
+    return a8fc::is_game_paused() ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL

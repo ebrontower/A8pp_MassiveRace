@@ -1,12 +1,13 @@
 #pragma once
 // Real-time 3D holographic sphere (and 3D forward-corridor capsule) range preview renderer
 // for distance tuning in the floating overlay.
-// - True 3D spherical geometry (exact world-space radius R, strictly monotonic with slider!).
+// - World-level depth occlusion (GL_LEQUAL only, back-to-front face sorting): buildings, terrain,
+//   tunnels and cars naturally occlude the sphere just like any other 3D object in the world.
+// - Center beacon orb stays at exact sphere center with GL_ALWAYS (never occluded) so the player
+//   position is always immediately visible even from afar or behind obstacles.
 // - Respects EngineConfig::range_ring_player_center ([79]):
-//     ON  -> always centers the 3D sphere on the player/focused vehicle (ideal for FreeCam!).
-//     OFF -> centers on each parameter's live engine reference point (camera in FreeCam, etc.).
-// - Screen-space derivative-stabilized lat/lon grid + bold equator + 3D Fresnel silhouette rim
-//   + two-pass depth-aware X-ray rendering so spheres stay unmistakable from 5m to 4000m.
+//     ON  -> centers the 3D sphere on the player/focused vehicle (ideal for FreeCam!).
+//     OFF -> centers on each parameter's live engine reference point.
 // - Zero overhead when inactive (single atomic check). Zero libGLES DT_NEEDED linkage.
 
 #include <GLES3/gl31.h>
@@ -173,7 +174,6 @@ struct GL {
     void* (*eglGetCurrentContext)();
     decltype(&glGetIntegerv) GetIntegerv;
     decltype(&glGetBooleanv) GetBooleanv;
-    decltype(&glGetError) GetError;
     decltype(&glIsEnabled) IsEnabled;
     decltype(&glEnable) Enable;
     decltype(&glDisable) Disable;
@@ -211,6 +211,8 @@ struct GL {
     decltype(&glBlendEquationSeparate) BlendEquationSeparate;
     decltype(&glDepthMask) DepthMask;
     decltype(&glDepthFunc) DepthFunc;
+    decltype(&glCullFace) CullFace;
+    decltype(&glFrontFace) FrontFace;
     decltype(&glColorMask) ColorMask;
     decltype(&glDrawElements) DrawElements;
 
@@ -228,7 +230,6 @@ struct GL {
 #define RP_GL(fn) if (!(fn = (decltype(fn))dlsym(gles, "gl" #fn))) return false
         RP_GL(GetIntegerv);
         RP_GL(GetBooleanv);
-        RP_GL(GetError);
         RP_GL(IsEnabled);
         RP_GL(Enable);
         RP_GL(Disable);
@@ -266,6 +267,8 @@ struct GL {
         RP_GL(BlendEquationSeparate);
         RP_GL(DepthMask);
         RP_GL(DepthFunc);
+        RP_GL(CullFace);
+        RP_GL(FrontFace);
         RP_GL(ColorMask);
         RP_GL(DrawElements);
 #undef RP_GL
@@ -293,9 +296,10 @@ out vec2 vUV;
 void main() {
     vec3 wp = uObjCenter + inPos * uObjScale;
     vec4 clip = uVP * vec4(wp, 1.0);
-    // Keep very large far-horizon spheres (up to 4000m) visible right on the horizon
-    if (clip.w > 0.0 && clip.z > clip.w * 0.9985) {
-        clip.z = clip.w * 0.9985;
+    // Only clamp vertices truly beyond the far clip plane so depth occlusion
+    // stays 100% accurate out to far (hyperbolic z_ndc is >0.9995 at 1000m).
+    if (clip.w > 0.0 && clip.z > clip.w * 0.999998) {
+        clip.z = clip.w * 0.999998;
     }
     gl_Position = clip;
     vWorldPos = wp;
@@ -309,88 +313,67 @@ precision highp float;
 in vec3 vWorldPos;
 in vec3 vNorm;
 in vec2 vUV;
-uniform vec4 uColor;       // rgb + master alpha
+
+uniform vec4 uColor;         // rgb + master alpha
 uniform vec3 uCamPos;
 uniform vec3 uSphereCenter;
 uniform vec2 uSectorDir;
-uniform vec2 uGridDivs;    // x = longitude meridians, y = latitude bands (pole-to-pole)
-uniform float uOccluded;   // 0.0 = visible (GL_LEQUAL), 1.0 = X-ray behind geometry (GL_GREATER)
-uniform float uCamInside;  // 0.0 = camera outside sphere, 1.0 = camera inside sphere
-uniform float uSectorMode; // 0.0 = full sphere, 1.0 = behind-camera hemisphere emphasis
-uniform float uBeaconMode; // 0.0 = holographic wireframe sphere, 1.0 = solid glowing center orb
+uniform vec2 uGridDivs;      // x = longitude meridians, y = latitude bands
+uniform float uCamInside;    // 0.0 = outside sphere, 1.0 = inside sphere
+uniform float uSectorMode;   // 0.0 = full sphere, 1.0 = behind-camera hemisphere emphasis
+uniform float uBeaconMode;   // 0.0 = holographic sphere, 1.0 = non-occluded center orb
 uniform float uTime;
+
 layout(location=0) out vec4 fragColor;
+
 void main() {
     vec3 baseCol = uColor.rgb;
     vec3 N = normalize(vNorm);
     vec3 V = normalize(uCamPos - vWorldPos);
     float ndv = dot(N, V);
-    float fresnel = pow(1.0 - clamp(abs(ndv), 0.0, 1.0), 2.1);
+    float fresnel = pow(1.0 - clamp(abs(ndv), 0.0, 1.0), 2.2);
 
     if (uBeaconMode > 0.5) {
-        // Compact glowing 3D center marker orb
         float core = 0.55 + 0.45 * clamp(abs(ndv), 0.0, 1.0);
-        float a = (uOccluded > 0.5 ? 0.55 : 0.92) * uColor.a;
         vec3 col = mix(baseCol * 1.25, vec3(1.0), core * 0.65);
-        fragColor = vec4(col, a);
+        fragColor = vec4(col, 0.92 * uColor.a);
         return;
     }
 
-    // Continuous grid coordinates -> derivative-stabilized minimum pixel thickness at ANY radius!
+    // Continuous derivative-stabilized lat/lon wireframe grid + bold equator
     float lonScaled = vUV.x * uGridDivs.x;
-    float latScaled = vUV.y * (uGridDivs.y * 0.5); // vUV.y in [-1..+1]
-    float fwLon = clamp(fwidth(lonScaled), 0.0005, 0.38);
-    float fwLat = clamp(fwidth(latScaled), 0.0005, 0.38);
-    float fwEq  = clamp(fwidth(vUV.y),     0.0005, 0.25);
+    float latScaled = vUV.y * (uGridDivs.y * 0.5);
+    float fwLon = clamp(fwidth(lonScaled), 0.0005, 0.35);
+    float fwLat = clamp(fwidth(latScaled), 0.0005, 0.35);
+    float fwEq  = clamp(fwidth(vUV.y),     0.0005, 0.22);
 
-    // Bold horizontal equator ring (z == sphereCenter.z, vUV.y == 0)
-    float eqCore = smoothstep(fwEq * 3.6 + 0.015, fwEq * 0.45, abs(vUV.y));
-    float eqEdge = smoothstep(fwEq * 6.2 + 0.032, fwEq * 2.2 + 0.012, abs(vUV.y)) * (1.0 - eqCore);
-
-    // Latitude parallels
+    float eqCore = smoothstep(fwEq * 2.8 + 0.010, fwEq * 0.40, abs(vUV.y));
     float latDist = abs(fract(latScaled + 0.5) - 0.5);
-    float latLine = smoothstep(fwLat * 2.1 + 0.016, fwLat * 0.35, latDist);
+    float latLine = smoothstep(fwLat * 1.7 + 0.012, fwLat * 0.30, latDist);
 
-    // Longitude meridians (fade smoothly near poles so poles stay clean)
-    float lonDist = abs(fract(lonScaled - uTime * 0.06 + 0.5) - 0.5);
+    float lonDist = abs(fract(lonScaled - uTime * 0.05 + 0.5) - 0.5);
     float poleFade = smoothstep(0.95, 0.76, abs(vUV.y));
-    float lonLine = smoothstep(fwLon * 2.1 + 0.016, fwLon * 0.35, lonDist) * poleFade;
+    float lonLine = smoothstep(fwLon * 1.7 + 0.012, fwLon * 0.30, lonDist) * poleFade;
 
-    float grid = max(eqCore, max(latLine, lonLine) * 0.78);
+    float grid = max(eqCore * 0.80, max(latLine, lonLine) * 0.54);
 
-    // Subtle animated latitude scan pulse sweeping upward
-    float scan = smoothstep(0.86, 1.0, sin((vUV.y * 2.0 - uTime * 0.55) * 6.2831853)) * 0.14;
+    // Subtle upward holographic scan wave
+    float scan = smoothstep(0.88, 1.0, sin((vUV.y * 2.0 - uTime * 0.50) * 6.2831853)) * 0.08;
 
-    // Front vs back hemisphere depth cue when camera is OUTSIDE the sphere
+    // Front vs back hemisphere depth cue (pure world-level translucent bubble)
     float faceWeight = 1.0;
     float rimGlow = 0.0;
     if (uCamInside < 0.5) {
-        faceWeight = (ndv >= 0.0) ? 1.0 : 0.36;
-        rimGlow = (ndv >= 0.0) ? (fresnel * 0.88) : (fresnel * 0.30);
+        faceWeight = (ndv >= 0.0) ? 1.0 : 0.40;
+        rimGlow = (ndv >= 0.0) ? (fresnel * 0.70) : (fresnel * 0.26);
     } else {
-        // Inside sphere: looking at inner dome surface (ndv <= 0)
-        faceWeight = (ndv <= 0.0) ? 1.0 : 0.25;
-        rimGlow = fresnel * 0.22;
+        faceWeight = (ndv <= 0.0) ? 1.0 : 0.22;
+        rimGlow = fresnel * 0.16;
     }
 
-    float shellFill = (uCamInside < 0.5 ? 0.18 : 0.11) + scan;
-    float a;
-    vec3 col;
-
-    if (uOccluded > 0.5) {
-        // X-ray occluded pass (underground / behind buildings & hills):
-        // Keep wireframe grid + equator + Fresnel silhouette rim crisp and clear, keep fill light
-        float wire = max(max(eqCore * 0.82, grid * 0.62), rimGlow * 0.55);
-        a = clamp(max(wire, shellFill * 0.32) * faceWeight, 0.0, 0.82);
-        col = mix(baseCol * 1.15, vec3(1.0), eqCore * 0.40 + rimGlow * 0.25);
-    } else {
-        // Unoccluded visible pass: vivid holographic shell + dark contrast shoulder around equator
-        float bright = clamp(max(max(grid * 0.96, rimGlow), shellFill) * faceWeight, 0.0, 1.0);
-        float outline = eqEdge * 0.68 * faceWeight;
-        a = clamp(max(bright, outline), 0.0, 1.0);
-        vec3 neon = mix(baseCol * 1.22, vec3(1.0), eqCore * 0.48 + rimGlow * 0.32 + grid * 0.12);
-        col = mix(baseCol * 0.12, neon, clamp(bright / max(a, 0.001), 0.0, 1.0));
-    }
+    float shellFill = (uCamInside < 0.5 ? 0.09 : 0.055) + scan;
+    float finalAlpha = clamp(max(max(grid, rimGlow), shellFill) * faceWeight, 0.0, 0.88);
+    vec3  finalCol   = mix(baseCol * 1.15, vec3(1.0), eqCore * 0.38 + rimGlow * 0.30 + grid * 0.10);
 
     if (uSectorMode > 0.5) {
         vec2 rel = vWorldPos.xy - uSphereCenter.xy;
@@ -400,13 +383,13 @@ void main() {
             float frontFactor = smoothstep(0.22, 0.46, fwdDot);
             float dash = step(0.45, fract(lonScaled * 0.5));
             float weight = mix(1.0, 0.22 * (0.45 + 0.55 * dash), frontFactor);
-            a *= weight;
+            finalAlpha *= weight;
         }
     }
 
-    a *= uColor.a;
-    if (a < 0.008) discard;
-    fragColor = vec4(col, a);
+    finalAlpha *= uColor.a;
+    if (finalAlpha < 0.008) discard;
+    fragColor = vec4(finalCol, finalAlpha);
 }
 )GLSL";
 
@@ -416,16 +399,16 @@ struct SphereVert {
     float u, v;
 };
 
-// Static unit sphere topology: 40 latitude bands x 72 longitude columns
+// Static unit sphere topology: 40 latitude bands x 72 longitude columns (outward CCW)
 static constexpr int SPH_LAT = 40;
 static constexpr int SPH_LON = 72;
 static constexpr int SPH_VERTS = (SPH_LAT + 1) * (SPH_LON + 1); // 2993
 static constexpr int SPH_IDXS  = SPH_LAT * SPH_LON * 6;         // 17280
 
-// Dynamic 3D forward-corridor capsule topology: 34 axial bands x 72 radial columns
-static constexpr int CAP_REAR_RINGS  = 14;
+// Dynamic 3D forward-corridor capsule topology: 34 axial bands x 72 radial columns (outward CCW)
+static constexpr int CAP_REAR_RINGS   = 14;
 static constexpr int CAP_BARREL_RINGS = 6;
-static constexpr int CAP_FRONT_RINGS = 14;
+static constexpr int CAP_FRONT_RINGS  = 14;
 static constexpr int CAP_BANDS = CAP_REAR_RINGS + CAP_BARREL_RINGS + CAP_FRONT_RINGS; // 34
 static constexpr int CAP_LON   = 72;
 static constexpr int CAP_VERTS = (CAP_BANDS + 1) * (CAP_LON + 1); // 2555
@@ -440,19 +423,17 @@ static bool       g_meshes_built = false;
 static void build_static_meshes() {
     if (g_meshes_built) return;
     g_meshes_built = true;
-    static constexpr float PI     = 3.14159265359f;
-    static constexpr float TWO_PI = 6.28318530718f;
+    static constexpr float TWO_PI  = 6.28318530718f;
     static constexpr float HALF_PI = 1.57079632679f;
 
-    // 1. Unit sphere vertices + indices
     int v = 0;
     for (int iy = 0; iy <= SPH_LAT; ++iy) {
-        float ty = (float)iy / (float)SPH_LAT;      // 0..1
-        float v_norm = -1.0f + 2.0f * ty;           // -1 (south) .. 0 (equator) .. +1 (north)
+        float ty = (float)iy / (float)SPH_LAT;
+        float v_norm = -1.0f + 2.0f * ty; // -1 (south) .. 0 (equator) .. +1 (north)
         float lat = v_norm * HALF_PI;
         float cl = cosf(lat), sl = sinf(lat);
         for (int ix = 0; ix <= SPH_LON; ++ix) {
-            float u = (float)ix / (float)SPH_LON;   // monotonic 0..1
+            float u = (float)ix / (float)SPH_LON;
             float lon = u * TWO_PI;
             float co = cosf(lon), so = sinf(lon);
             float x = cl * co, y = cl * so, z = sl;
@@ -472,7 +453,6 @@ static void build_static_meshes() {
         }
     }
 
-    // 2. Capsule indices (fixed topology; vertices updated dynamically per capsule)
     k = 0;
     const int stride_c = CAP_LON + 1;
     for (int iy = 0; iy < CAP_BANDS; ++iy) {
@@ -492,9 +472,9 @@ static GLuint g_prog = 0;
 static GLuint g_sph_vao = 0, g_sph_vbo = 0, g_sph_ibo = 0;
 static GLuint g_cap_vao = 0, g_cap_vbo = 0, g_cap_ibo = 0;
 static GLint  g_loc_vp = -1, g_loc_obj_c = -1, g_loc_obj_s = -1;
-static GLint  g_loc_col = -1, g_loc_cam = -1, g_loc_sc = -1, g_loc_sdir = -1;
-static GLint  g_loc_divs = -1, g_loc_occ = -1, g_loc_inside = -1;
-static GLint  g_loc_smode = -1, g_loc_beacon = -1, g_loc_time = -1;
+static GLint  g_loc_col = -1, g_loc_cam = -1, g_loc_sc = -1;
+static GLint  g_loc_sdir = -1, g_loc_divs = -1;
+static GLint  g_loc_inside = -1, g_loc_smode = -1, g_loc_beacon = -1, g_loc_time = -1;
 static GLint  g_max_draw_bufs = 1;
 static bool   g_init_failed = false;
 
@@ -613,12 +593,11 @@ static bool ensure_gl_resources() {
     g_loc_sc     = g_gl.GetUniformLocation(prog, "uSphereCenter");
     g_loc_sdir   = g_gl.GetUniformLocation(prog, "uSectorDir");
     g_loc_divs   = g_gl.GetUniformLocation(prog, "uGridDivs");
-    g_loc_occ    = g_gl.GetUniformLocation(prog, "uOccluded");
     g_loc_inside = g_gl.GetUniformLocation(prog, "uCamInside");
     g_loc_smode  = g_gl.GetUniformLocation(prog, "uSectorMode");
     g_loc_beacon = g_gl.GetUniformLocation(prog, "uBeaconMode");
     g_loc_time   = g_gl.GetUniformLocation(prog, "uTime");
-    RP_LOGI("GLES 3.0 3D sphere preview initialized (prog=%u sphVao=%u capVao=%u)", g_prog, g_sph_vao, g_cap_vao);
+    RP_LOGI("GLES 3.0 world-depth 3D sphere preview initialized (prog=%u)", g_prog);
     return true;
 }
 
@@ -683,30 +662,28 @@ static void build_capsule_verts(const SphereSpec& s) {
     const float lead = s.lead_m;
     const float back = s.cam_back_m;
 
-    // Orthonormal 3D basis (F = cap_dir, U = right-ish horizontal, W = up-ish perp)
+    // Right-handed orthonormal basis (F, U, W) with W = cross(F, U) -> outward CCW winding!
     Vec3 F = s.cap_dir;
     float fl = sqrtf(F.x * F.x + F.y * F.y + F.z * F.z);
     if (fl > 1e-4f) { F.x /= fl; F.y /= fl; F.z /= fl; }
     else { F = { 0.0f, 1.0f, 0.0f }; }
     Vec3 refUp = (fabsf(F.z) < 0.92f) ? Vec3{ 0.0f, 0.0f, 1.0f } : Vec3{ 1.0f, 0.0f, 0.0f };
-    // U = normalize(cross(F, refUp))
     Vec3 U = { F.y * refUp.z - F.z * refUp.y,
                F.z * refUp.x - F.x * refUp.z,
                F.x * refUp.y - F.y * refUp.x };
     float ul = sqrtf(U.x * U.x + U.y * U.y + U.z * U.z);
     if (ul > 1e-5f) { U.x /= ul; U.y /= ul; U.z /= ul; } else { U = { 1.0f, 0.0f, 0.0f }; }
-    // W = cross(U, F)
-    Vec3 W = { U.y * F.z - U.z * F.y,
-               U.z * F.x - U.x * F.z,
-               U.x * F.y - U.y * F.x };
+    Vec3 W = { F.y * U.z - F.z * U.y,
+               F.z * U.x - F.x * U.z,
+               F.x * U.y - F.y * U.x };
 
     int v = 0;
     for (int r = 0; r <= CAP_BANDS; ++r) {
         float along = 0.0f, rho = R;
-        float nf = 0.0f, nr = 1.0f; // normal components along F and radial
+        float nf = 0.0f, nr = 1.0f;
         if (r <= CAP_REAR_RINGS) {
-            float t = (float)r / (float)CAP_REAR_RINGS; // 0 (rear pole) .. 1 (rear seam)
-            float phi = -HALF_PI + t * HALF_PI;         // -pi/2 .. 0
+            float t = (float)r / (float)CAP_REAR_RINGS;
+            float phi = -HALF_PI + t * HALF_PI;
             along = -back + R * sinf(phi);
             rho   = R * cosf(phi);
             nf    = sinf(phi);
@@ -719,18 +696,14 @@ static void build_capsule_verts(const SphereSpec& s) {
             nr    = 1.0f;
         } else {
             float t = (float)(r - CAP_REAR_RINGS - CAP_BARREL_RINGS) / (float)CAP_FRONT_RINGS;
-            float phi = t * HALF_PI;                    // 0 .. +pi/2 (front tip)
+            float phi = t * HALF_PI;
             along = lead + a_front * sinf(phi);
             rho   = R * cosf(phi);
-            // Ellipsoid normal: (sin(phi)/a_front, cos(phi)/R) ~ (sin(phi)*R, cos(phi)*a_front)
             nf    = sinf(phi) * fmaxf(R, 0.5f);
             nr    = cosf(phi) * fmaxf(a_front, 0.5f);
             float nl = sqrtf(nf * nf + nr * nr);
             if (nl > 1e-5f) { nf /= nl; nr /= nl; }
         }
-
-        // Axial coordinate mapped monotonically to [-1..+1] so lat bands wrap neatly along capsule!
-        float v_ax = -1.0f + 2.0f * ((float)r / (float)CAP_BANDS);
 
         for (int ix = 0; ix <= CAP_LON; ++ix) {
             float u = (float)ix / (float)CAP_LON;
@@ -750,10 +723,7 @@ static void build_capsule_verts(const SphereSpec& s) {
             float nl = sqrtf(nx * nx + ny * ny + nz * nz);
             if (nl > 1e-5f) { nx /= nl; ny /= nl; nz /= nl; }
 
-            // Use world-Z height relative to center as v so horizontal road-level equator stays bold!
             float v_eq = clampf((pz - s.center.z) / fmaxf(R, 1.0f), -1.0f, 1.0f);
-            // Blend slight axial grid cue via u; keep v_eq for true horizontal equator at z == center.z
-            (void)v_ax;
             g_cap_verts[v++] = { px, py, pz, nx, ny, nz, u, v_eq };
         }
     }
@@ -792,18 +762,25 @@ static void draw_sphere_spec(const SphereSpec& s, const Vec3& cam_pos, float mas
     }
 
     const float base_a = s.alpha * master_alpha;
-
-    // Pass 1: Unoccluded 3D sphere (in front of terrain, buildings & cars)
-    g_gl.Uniform1f(g_loc_occ, 0.0f);
-    g_gl.DepthFunc(GL_LEQUAL);
     g_gl.Uniform4f(g_loc_col, s.r, s.g, s.b, base_a);
-    g_gl.DrawElements(GL_TRIANGLES, idx_count, GL_UNSIGNED_SHORT, nullptr);
 
-    // Pass 2: Occluded X-ray wireframe (clearly visible underground & behind buildings/hills)
-    g_gl.Uniform1f(g_loc_occ, 1.0f);
-    g_gl.DepthFunc(GL_GREATER);
-    g_gl.Uniform4f(g_loc_col, s.r, s.g, s.b, base_a * 0.85f);
+    if (s.beacon) {
+        // Center marker always stays visible on top (no depth occlusion) so player location is unmistakable!
+        g_gl.DepthFunc(GL_ALWAYS);
+        g_gl.CullFace(GL_BACK);
+        g_gl.DrawElements(GL_TRIANGLES, idx_count, GL_UNSIGNED_SHORT, nullptr);
+        g_gl.DepthFunc(GL_LEQUAL);
+        return;
+    }
+
+    // Back-to-front world-level transparent rendering (strictly GL_LEQUAL, zero X-ray overwrite!)
+    g_gl.DepthFunc(GL_LEQUAL);
+    g_gl.CullFace(GL_FRONT); // inner/far shell first
     g_gl.DrawElements(GL_TRIANGLES, idx_count, GL_UNSIGNED_SHORT, nullptr);
+    if (!inside) {
+        g_gl.CullFace(GL_BACK); // outer/near shell second
+        g_gl.DrawElements(GL_TRIANGLES, idx_count, GL_UNSIGNED_SHORT, nullptr);
+    }
 }
 
 // ============================================================================
@@ -840,7 +817,6 @@ static int build_spheres_for_param(int param_idx, const FrameContext& fc, Sphere
     };
 
     auto apply_capsule = [&](SphereSpec& s) {
-        // Apply exact 3D forward-corridor stretch when driving fast (player-referenced)
         if ((lock_player || !fc.freecam_on) && fc.fade_has_dir &&
             (fc.fade_lead_m > 0.25f || fc.fade_cam_back_m > 0.25f || fc.fade_speed_scale > 1.01f)) {
             s.capsule     = true;
@@ -959,16 +935,16 @@ static int build_spheres_for_param(int param_idx, const FrameContext& fc, Sphere
             break;
     }
 
-    // Add a compact glowing 3D center orb when viewing the sphere from outside / afar (e.g. FreeCam)
+    // Exact-center glowing 3D marker (no Z lift, always rendered on top without depth occlusion)
     if (count > 0 && count < 3) {
         const Vec3& oc = out[0].center;
         float dx = fc.cam_pos.x - oc.x;
         float dy = fc.cam_pos.y - oc.y;
         float dz = fc.cam_pos.z - oc.z;
         float dist = sqrtf(dx * dx + dy * dy + dz * dz);
-        if (dist > 15.0f && out[0].radius > 6.0f) {
-            SphereSpec orb = make_sphere(oc, clampf(dist * 0.015f, 1.6f, 10.0f),
-                                         out[0].r, out[0].g, out[0].b, 0.92f, false);
+        if (dist > 10.0f && out[0].radius > 4.0f) {
+            SphereSpec orb = make_sphere(oc, clampf(dist * 0.014f, 1.2f, 9.0f),
+                                         out[0].r, out[0].g, out[0].b, 0.95f, false);
             orb.beacon = true;
             out[count++] = orb;
         }
@@ -1003,28 +979,30 @@ static void render(const FrameContext& fc) {
     if (cnt <= 0) return;
 
     // Save ALL GL state we touch so Jet's GLContext shadow state remains 100% consistent
-    GLint saved_prog     = g_gl.geti(GL_CURRENT_PROGRAM);
-    GLint saved_vao      = g_gl.geti(GL_VERTEX_ARRAY_BINDING);
-    GLint saved_vbo      = g_gl.geti(GL_ARRAY_BUFFER_BINDING);
+    GLint saved_prog      = g_gl.geti(GL_CURRENT_PROGRAM);
+    GLint saved_vao       = g_gl.geti(GL_VERTEX_ARRAY_BINDING);
+    GLint saved_vbo       = g_gl.geti(GL_ARRAY_BUFFER_BINDING);
     GLboolean saved_blend = g_gl.IsEnabled(GL_BLEND);
-    GLint saved_srgb     = g_gl.geti(GL_BLEND_SRC_RGB);
-    GLint saved_drgb     = g_gl.geti(GL_BLEND_DST_RGB);
-    GLint saved_sa       = g_gl.geti(GL_BLEND_SRC_ALPHA);
-    GLint saved_da       = g_gl.geti(GL_BLEND_DST_ALPHA);
-    GLint saved_eq_rgb   = g_gl.geti(GL_BLEND_EQUATION_RGB);
-    GLint saved_eq_a     = g_gl.geti(GL_BLEND_EQUATION_ALPHA);
+    GLint saved_srgb      = g_gl.geti(GL_BLEND_SRC_RGB);
+    GLint saved_drgb      = g_gl.geti(GL_BLEND_DST_RGB);
+    GLint saved_sa        = g_gl.geti(GL_BLEND_SRC_ALPHA);
+    GLint saved_da        = g_gl.geti(GL_BLEND_DST_ALPHA);
+    GLint saved_eq_rgb    = g_gl.geti(GL_BLEND_EQUATION_RGB);
+    GLint saved_eq_a      = g_gl.geti(GL_BLEND_EQUATION_ALPHA);
     GLboolean saved_dtest = g_gl.IsEnabled(GL_DEPTH_TEST);
     GLboolean saved_dmask = GL_TRUE;
     g_gl.GetBooleanv(GL_DEPTH_WRITEMASK, &saved_dmask);
-    GLint saved_dfunc    = g_gl.geti(GL_DEPTH_FUNC);
-    GLboolean saved_cull = g_gl.IsEnabled(GL_CULL_FACE);
+    GLint saved_dfunc     = g_gl.geti(GL_DEPTH_FUNC);
+    GLboolean saved_cull  = g_gl.IsEnabled(GL_CULL_FACE);
+    GLint saved_cull_mode = g_gl.geti(GL_CULL_FACE_MODE);
+    GLint saved_front     = g_gl.geti(GL_FRONT_FACE);
     GLboolean saved_cmask[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
     g_gl.GetBooleanv(GL_COLOR_WRITEMASK, saved_cmask);
-    GLboolean saved_scissor  = g_gl.IsEnabled(GL_SCISSOR_TEST);
-    GLboolean saved_stencil  = g_gl.IsEnabled(GL_STENCIL_TEST);
-    GLboolean saved_poffset  = g_gl.IsEnabled(GL_POLYGON_OFFSET_FILL);
-    GLboolean saved_atoc     = g_gl.IsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE);
-    GLboolean saved_discard  = g_gl.IsEnabled(GL_RASTERIZER_DISCARD);
+    GLboolean saved_scissor = g_gl.IsEnabled(GL_SCISSOR_TEST);
+    GLboolean saved_stencil = g_gl.IsEnabled(GL_STENCIL_TEST);
+    GLboolean saved_poffset = g_gl.IsEnabled(GL_POLYGON_OFFSET_FILL);
+    GLboolean saved_atoc    = g_gl.IsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE);
+    GLboolean saved_discard = g_gl.IsEnabled(GL_RASTERIZER_DISCARD);
 
     // Protect MRT COLOR_ATTACHMENT1 (linearZ) if active on non-default FBO
     GLint fbo = g_gl.geti(GL_DRAW_FRAMEBUFFER_BINDING);
@@ -1048,7 +1026,8 @@ static void render(const FrameContext& fc) {
     g_gl.Disable(GL_POLYGON_OFFSET_FILL);
     g_gl.Disable(GL_SAMPLE_ALPHA_TO_COVERAGE);
     g_gl.Disable(GL_RASTERIZER_DISCARD);
-    g_gl.Disable(GL_CULL_FACE);
+    g_gl.Enable(GL_CULL_FACE);
+    g_gl.FrontFace(GL_CCW);
     g_gl.Enable(GL_DEPTH_TEST);
     g_gl.DepthMask(GL_FALSE);
     g_gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
@@ -1059,9 +1038,12 @@ static void render(const FrameContext& fc) {
     g_gl.UseProgram(g_prog);
     g_gl.UniformMatrix4fv(g_loc_vp, 1, GL_FALSE, fc.vp);
 
-    // Draw companion spheres & center orb first, primary sphere last
+    // Draw companion spheres first, primary sphere next, and non-occluded center orb last on top
     for (int i = cnt - 1; i >= 0; --i) {
-        draw_sphere_spec(spheres[i], fc.cam_pos, master_alpha, time_sec);
+        if (!spheres[i].beacon) draw_sphere_spec(spheres[i], fc.cam_pos, master_alpha, time_sec);
+    }
+    for (int i = 0; i < cnt; ++i) {
+        if (spheres[i].beacon) draw_sphere_spec(spheres[i], fc.cam_pos, master_alpha, time_sec);
     }
 
     if (changed_draw_bufs) {
@@ -1076,6 +1058,8 @@ static void render(const FrameContext& fc) {
     g_gl.DepthFunc(saved_dfunc);
     g_gl.DepthMask(saved_dmask);
     g_gl.toggle(GL_DEPTH_TEST, saved_dtest != GL_FALSE);
+    g_gl.FrontFace((GLenum)saved_front);
+    g_gl.CullFace((GLenum)saved_cull_mode);
     g_gl.toggle(GL_CULL_FACE, saved_cull != GL_FALSE);
     g_gl.ColorMask(saved_cmask[0], saved_cmask[1], saved_cmask[2], saved_cmask[3]);
     g_gl.toggle(GL_SCISSOR_TEST, saved_scissor != GL_FALSE);

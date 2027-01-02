@@ -622,12 +622,20 @@ public final class InGameOverlay {
         sMain.post(new AttachTask(this, act));
     }
 
+    public void onActivityPaused(final Activity act) {
+        sMain.post(new PauseResetInputTask(this, act));
+    }
+
     public void onActivityDestroyed(final Activity act) {
         sMain.post(new DetachTask(this, act));
     }
 
     public void syncTimeFrozenFromExternal(final boolean frozen) {
         sMain.post(new SyncFreezeTask(this, frozen));
+    }
+
+    public void syncFreeCamAndFreezeFromNative(final boolean freecam, final boolean frozen) {
+        sMain.post(new SyncNativeCamStateTask(this, freecam, frozen));
     }
 
     public boolean handleBackKey() {
@@ -859,6 +867,20 @@ public final class InGameOverlay {
         }
     }
 
+    private static final class PauseResetInputTask implements Runnable {
+        private final InGameOverlay ov;
+        private final Activity act;
+        PauseResetInputTask(InGameOverlay ov, Activity act) { this.ov = ov; this.act = act; }
+        @Override public void run() {
+            if (act != null && act != ov.mActRef.get()) return;
+            ov.mMoveFwd = 0f;
+            ov.mMoveRight = 0f;
+            ov.mMoveUp = 0f;
+            if (ov.mTouchLayer != null) ov.mTouchLayer.resetPointers();
+            else RaceTweaksHook.setFreeCamMoveFromOverlay(0f, 0f, 0f);
+        }
+    }
+
     private static final class SyncFreezeTask implements Runnable {
         private final InGameOverlay ov;
         private final boolean frozen;
@@ -866,6 +888,26 @@ public final class InGameOverlay {
         @Override public void run() {
             ov.mTimeFrozen = frozen;
             ov.refreshQuickButtons();
+        }
+    }
+
+    private static final class SyncNativeCamStateTask implements Runnable {
+        private final InGameOverlay ov;
+        private final boolean freecam;
+        private final boolean frozen;
+        SyncNativeCamStateTask(InGameOverlay ov, boolean freecam, boolean frozen) {
+            this.ov = ov; this.freecam = freecam; this.frozen = frozen;
+        }
+        @Override public void run() {
+            ov.mFreeCamActive = freecam;
+            ov.mTimeFrozen = frozen;
+            if (!freecam) {
+                ov.mMoveFwd = 0f;
+                ov.mMoveRight = 0f;
+                ov.mMoveUp = 0f;
+                if (ov.mTouchLayer != null) ov.mTouchLayer.resetPointers();
+            }
+            ov.applyVisibilityStates();
         }
     }
 
@@ -1366,6 +1408,10 @@ public final class InGameOverlay {
             mRootLayer.setVisibility(View.VISIBLE);
             mTimeFrozen = RaceTweaksHook.isTimeFrozenNative();
             mFreeCamActive = RaceTweaksHook.isFreeCamEnabledNative();
+            if (!mFreeCamActive) {
+                mMoveUp = 0f;
+                if (mTouchLayer != null) mTouchLayer.resetPointers();
+            }
             applyVisibilityStates();
             return;
         }
@@ -2598,6 +2644,10 @@ public final class InGameOverlay {
         } else {
             if (isOnlineRestrictedRace()) {
                 showToast(tr("多人联机/线上模式已自动禁用", "Auto-disabled in Multiplayer / online events"));
+                return;
+            }
+            if (RaceTweaksHook.isGamePausedNative()) {
+                showToast(tr("游戏当前已暂停，请先继续比赛再开启自由视角", "Game is paused — resume the race first"));
                 return;
             }
             mWasFrozenBeforeFreeCam = mTimeFrozen;

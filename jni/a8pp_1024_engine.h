@@ -6659,6 +6659,12 @@ static void hook_GameLevelRender(void* level) {
     auto* scene = (uint8_t*)level;
     const bool trafficInst=g_frame_ecfg.gpu_instancing && g_traffic_started && g_traffic_hooked &&
         g_active_quickrace && g_race_cfg.traffic>0 && a8cheat::is_singleplayer_allowed();
+    if (gfx && gfx[0x251] && a8fc::is_freecam_enabled()) {
+        // Defense-in-depth: if an unanticipated modal pause sets gfx[0x251],
+        // exit FreeCam cleanly and notify Java so FreeCam HUD never blocks GS_Pause.
+        a8fc::restore_map(level);
+        a8fc::on_race_exit_or_restart(true);
+    }
     if (!is_large_race()) {
         InstancedCarRenderer::release_previous(level);
         if (!gfx[0x251] && !scene[0xd8]) {

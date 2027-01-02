@@ -47,7 +47,12 @@ static constexpr uint64_t OFF_GLOBAL_WORLD             = 0x028e3250; // World* (
 static constexpr uint64_t OFF_GLOBAL_PHYS_MGR          = 0x028e32b0; // PhysicsManager*
 static constexpr uint64_t OFF_PHYS_GET_WORLD           = 0x0053fc84; // PhysicsManager::GetWorld()
 static constexpr uint64_t OFF_BULLET_ASYNC_FLAG        = 0x028eaa20; // uint8_t async Bullet step in flight
+static constexpr uint64_t OFF_GLOBAL_GFX_SETTINGS_FC   = 0x028e32c0; // GameSettings* (+0x251 paused)
 static constexpr uint64_t OFF_INGAME_HUD_RENDER        = 0x00a2dfe0; // InGameHUD::Render(self)
+static constexpr uint64_t OFF_INGAME_HUD_PAUSE         = 0x00a347e4; // InGameHUD::Pause(self) -> pushes GS_Pause
+static constexpr uint64_t OFF_GAMEAPP_ON_SUSPEND       = 0x009d258c; // GameApp::OnSuspend(app) -> OS pause/focus loss
+static constexpr uint64_t OFF_INGAME_SUSPEND_VT0       = 0x02800b40; // GS_InGame suspend vtable slot (-> 0x00cc7c3c)
+static constexpr uint64_t OFF_INGAME_SUSPEND_VT1       = 0x0280b170; // GS_InGame alt suspend vtable slot (-> 0x00cc7c3c)
 static constexpr uint64_t OFF_GMR_DRAW_TOP_HUD         = 0x00a63478; // GameModeRendererBase::DrawTopHUD
 static constexpr uint64_t OFF_HUD_GUI_REND_CALL        = 0x00a2e058; // bl 0x4bd0ac inside InGameHUD::Render
 static constexpr uint64_t OFF_MINIMAP_RENDER           = 0x00a3d778; // Minimap::Render(gmr + 0xaba8)
@@ -79,6 +84,7 @@ struct Vec3 { float x, y, z; };
 struct Quat { float x, y, z, w; };
 
 static uintptr_t g_base = 0;
+static void (*g_on_state_changed)(bool freecam, bool frozen) = nullptr;
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static volatile int32_t g_time_frozen      = 0;
@@ -244,6 +250,12 @@ static inline void set_freecam_enabled(bool enabled) {
     FC_LOGI("FreeCam -> %d", enabled ? 1 : 0);
 }
 
+static inline bool is_game_paused() {
+    if (!g_base) return false;
+    auto* gfx = *(uint8_t**)(g_base + OFF_GLOBAL_GFX_SETTINGS_FC);
+    return gfx && gfx[0x251] != 0;
+}
+
 static inline bool is_in_race_scene() {
     return __atomic_load_n(&g_in_race_scene, __ATOMIC_ACQUIRE) != 0;
 }
@@ -277,13 +289,19 @@ static inline void set_freecam_speed(float speed_mps) {
 
 static inline void on_race_exit_or_restart(bool clear_time_freeze = true) {
     pthread_mutex_lock(&g_mu);
+    bool was_fc  = (__atomic_load_n(&g_freecam_active, __ATOMIC_ACQUIRE) != 0);
+    bool was_frz = (__atomic_load_n(&g_time_frozen, __ATOMIC_ACQUIRE) != 0);
     __atomic_store_n(&g_freecam_active, 0, __ATOMIC_RELEASE);
     if (clear_time_freeze) {
         __atomic_store_n(&g_time_frozen, 0, __ATOMIC_RELEASE);
     }
+    bool now_frz = (__atomic_load_n(&g_time_frozen, __ATOMIC_ACQUIRE) != 0);
     g_in_move_fwd = g_in_move_right = g_in_move_up = 0.0f;
     g_in_look_dyaw = g_in_look_dpitch = 0.0f;
     pthread_mutex_unlock(&g_mu);
+    if ((was_fc || (was_frz != now_frz)) && g_on_state_changed) {
+        g_on_state_changed(false, now_frz);
+    }
     g_fc_inited              = false;
     g_fc_in_render           = false;
     g_fc_map_override_active = false;
@@ -1163,6 +1181,60 @@ static void hook_InGameHudRender(void* hud) {
     orig_InGameHudRender(hud);
 }
 
+// Suppress system-triggered auto-pause (e.g. starting screen recording, pulling down
+// Quick Settings or Game Assistant sidebar, transient focus loss / Activity onPause)
+// in ALL modes (normal race, Cinema Mode, Time Freeze, Free Cam) while keeping manual
+// Pause button / Back key / controller Pause 100% functional.
+static thread_local int g_in_app_suspend = 0;
+
+using FnGameAppOnSuspend = void(*)(void* app);
+static FnGameAppOnSuspend orig_GameAppOnSuspend = nullptr;
+
+static void hook_GameAppOnSuspend(void* app) {
+    ++g_in_app_suspend;
+    orig_GameAppOnSuspend(app);
+    --g_in_app_suspend;
+}
+
+using FnInGameSuspend = void(*)(void* self);
+static FnInGameSuspend orig_InGameSuspend0 = nullptr;
+static FnInGameSuspend orig_InGameSuspend1 = nullptr;
+
+static void hook_InGameSuspend0(void* self) {
+    ++g_in_app_suspend;
+    if (orig_InGameSuspend0) orig_InGameSuspend0(self);
+    --g_in_app_suspend;
+}
+
+static void hook_InGameSuspend1(void* self) {
+    ++g_in_app_suspend;
+    if (orig_InGameSuspend1) orig_InGameSuspend1(self);
+    --g_in_app_suspend;
+}
+
+using FnInGameHudPause = void(*)(void* hud);
+static FnInGameHudPause orig_InGameHudPause = nullptr;
+
+static void hook_InGameHudPause(void* hud) {
+    uintptr_t lr = (uintptr_t)__builtin_return_address(0);
+    uintptr_t lr_off = (g_base && lr >= g_base) ? (lr - g_base) : 0;
+    const bool is_auto_pause = (g_in_app_suspend > 0) ||
+                               (lr_off == 0x009d2850u) ||
+                               (lr_off == 0x0112113cu) ||
+                               (lr_off == 0x009ce468u);
+    if (is_auto_pause) {
+        FC_LOGI("Suppressed system auto-pause (InGameHUD::Pause lr=+0x%lx susp=%d)",
+                (unsigned long)lr_off, g_in_app_suspend);
+        return;
+    }
+    if (is_freecam_enabled()) {
+        FC_LOGI("Suppressed pause (InGameHUD::Pause lr=+0x%lx) while FreeCam is active",
+                (unsigned long)lr_off);
+        return;
+    }
+    orig_InGameHudPause(hud);
+}
+
 // In Free Cam (when HUD is not globally hidden), keep Minimap visible while hiding swaying 3D Top HUD.
 using FnDrawTopHud = void(*)(void* gmr);
 static FnDrawTopHud orig_DrawTopHud = nullptr;
@@ -1196,6 +1268,8 @@ static void hook_StuntHudRender(void* stunt_hud) {
 
 struct FreeCamHookStatus {
     bool allHud;
+    bool hudPause;
+    bool appSusp;
     bool topHud;
     bool guiHud;
     bool stuntHud;
@@ -1215,6 +1289,15 @@ static FreeCamHookStatus install_hooks(uintptr_t base) {
     FreeCamHookStatus st{};
     st.allHud    = a8hook::install_hook((void*)(base + OFF_INGAME_HUD_RENDER),
                                         (void*)hook_InGameHudRender, (void**)&orig_InGameHudRender);
+    st.hudPause  = a8hook::install_hook((void*)(base + OFF_INGAME_HUD_PAUSE),
+                                        (void*)hook_InGameHudPause, (void**)&orig_InGameHudPause);
+    bool okAppS  = a8hook::install_hook((void*)(base + OFF_GAMEAPP_ON_SUSPEND),
+                                        (void*)hook_GameAppOnSuspend, (void**)&orig_GameAppOnSuspend);
+    bool okIgS0  = a8hook::patch_vtable_slot(base + OFF_INGAME_SUSPEND_VT0, 0,
+                                             (void*)hook_InGameSuspend0, (void**)&orig_InGameSuspend0);
+    bool okIgS1  = a8hook::patch_vtable_slot(base + OFF_INGAME_SUSPEND_VT1, 0,
+                                             (void*)hook_InGameSuspend1, (void**)&orig_InGameSuspend1);
+    st.appSusp   = okAppS && okIgS0 && okIgS1;
     st.topHud    = a8hook::install_hook((void*)(base + OFF_GMR_DRAW_TOP_HUD),
                                         (void*)hook_DrawTopHud, (void**)&orig_DrawTopHud);
     st.guiHud    = a8hook::install_short_call((void*)(base + OFF_HUD_GUI_REND_CALL),
@@ -1242,8 +1325,8 @@ static FreeCamHookStatus install_hooks(uintptr_t base) {
     bool wrkUpd   = a8hook::install_hook((void*)(base + OFF_WRECK_FX_UPDATE),
                                          (void*)hook_WreckFxUpdate, (void**)&orig_WreckFxUpdate);
     st.wreckFx = wrkStart && wrkUpd;
-    FC_LOGI("FreeCam/HUD/LOD/Filter hooks: allHud=%d top=%d gui=%d stunt=%d frust=%d pvs=%d visZ=%d cull=%d lod=%d pfx=%d oil=%d lut=%d wrkFx=%d",
-            (int)st.allHud, (int)st.topHud, (int)st.guiHud, (int)st.stuntHud, (int)st.frustum, (int)st.pvsUpd,
+    FC_LOGI("FreeCam/HUD/LOD/Filter hooks: allHud=%d pause=%d appSusp=%d top=%d gui=%d stunt=%d frust=%d pvs=%d visZ=%d cull=%d lod=%d pfx=%d oil=%d lut=%d wrkFx=%d",
+            (int)st.allHud, (int)st.hudPause, (int)st.appSusp, (int)st.topHud, (int)st.guiHud, (int)st.stuntHud, (int)st.frustum, (int)st.pvsUpd,
             (int)st.visZone, (int)st.sceneCull, (int)st.modelLod, (int)st.postFx, (int)st.screenOil,
             (int)st.lutLayer, (int)st.wreckFx);
     return st;
