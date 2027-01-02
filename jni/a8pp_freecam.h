@@ -51,8 +51,6 @@ static constexpr uint64_t OFF_GLOBAL_GFX_SETTINGS_FC   = 0x028e32c0; // GameSett
 static constexpr uint64_t OFF_INGAME_HUD_RENDER        = 0x00a2dfe0; // InGameHUD::Render(self)
 static constexpr uint64_t OFF_INGAME_HUD_PAUSE         = 0x00a347e4; // InGameHUD::Pause(self) -> pushes GS_Pause
 static constexpr uint64_t OFF_GAMEAPP_ON_SUSPEND       = 0x009d258c; // GameApp::OnSuspend(app) -> OS pause/focus loss
-static constexpr uint64_t OFF_INGAME_SUSPEND_VT0       = 0x02800b40; // GS_InGame suspend vtable slot (-> 0x00cc7c3c)
-static constexpr uint64_t OFF_INGAME_SUSPEND_VT1       = 0x0280b170; // GS_InGame alt suspend vtable slot (-> 0x00cc7c3c)
 static constexpr uint64_t OFF_GMR_DRAW_TOP_HUD         = 0x00a63478; // GameModeRendererBase::DrawTopHUD
 static constexpr uint64_t OFF_HUD_GUI_REND_CALL        = 0x00a2e058; // bl 0x4bd0ac inside InGameHUD::Render
 static constexpr uint64_t OFF_MINIMAP_RENDER           = 0x00a3d778; // Minimap::Render(gmr + 0xaba8)
@@ -1196,22 +1194,6 @@ static void hook_GameAppOnSuspend(void* app) {
     --g_in_app_suspend;
 }
 
-using FnInGameSuspend = void(*)(void* self);
-static FnInGameSuspend orig_InGameSuspend0 = nullptr;
-static FnInGameSuspend orig_InGameSuspend1 = nullptr;
-
-static void hook_InGameSuspend0(void* self) {
-    ++g_in_app_suspend;
-    if (orig_InGameSuspend0) orig_InGameSuspend0(self);
-    --g_in_app_suspend;
-}
-
-static void hook_InGameSuspend1(void* self) {
-    ++g_in_app_suspend;
-    if (orig_InGameSuspend1) orig_InGameSuspend1(self);
-    --g_in_app_suspend;
-}
-
 using FnInGameHudPause = void(*)(void* hud);
 static FnInGameHudPause orig_InGameHudPause = nullptr;
 
@@ -1291,13 +1273,8 @@ static FreeCamHookStatus install_hooks(uintptr_t base) {
                                         (void*)hook_InGameHudRender, (void**)&orig_InGameHudRender);
     st.hudPause  = a8hook::install_hook((void*)(base + OFF_INGAME_HUD_PAUSE),
                                         (void*)hook_InGameHudPause, (void**)&orig_InGameHudPause);
-    bool okAppS  = a8hook::install_hook((void*)(base + OFF_GAMEAPP_ON_SUSPEND),
+    st.appSusp   = a8hook::install_hook((void*)(base + OFF_GAMEAPP_ON_SUSPEND),
                                         (void*)hook_GameAppOnSuspend, (void**)&orig_GameAppOnSuspend);
-    bool okIgS0  = a8hook::patch_vtable_slot(base + OFF_INGAME_SUSPEND_VT0, 0,
-                                             (void*)hook_InGameSuspend0, (void**)&orig_InGameSuspend0);
-    bool okIgS1  = a8hook::patch_vtable_slot(base + OFF_INGAME_SUSPEND_VT1, 0,
-                                             (void*)hook_InGameSuspend1, (void**)&orig_InGameSuspend1);
-    st.appSusp   = okAppS && okIgS0 && okIgS1;
     st.topHud    = a8hook::install_hook((void*)(base + OFF_GMR_DRAW_TOP_HUD),
                                         (void*)hook_DrawTopHud, (void**)&orig_DrawTopHud);
     st.guiHud    = a8hook::install_short_call((void*)(base + OFF_HUD_GUI_REND_CALL),
