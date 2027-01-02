@@ -133,6 +133,8 @@ public final class UserPresetStore {
         fast[38] = 10;
         fast[46] = 125;
         fast[47] = 5;
+        fast[80] = 175;
+        fast[81] = 160;
 
         int[] epic = defaultEngineVals();
         epic[0]  = 1200;
@@ -189,6 +191,8 @@ public final class UserPresetStore {
         max[38] = 32;
         max[46] = 300;
         max[47] = 2;
+        max[80] = 350;
+        max[81] = 300;
 
         return new BuiltinPreset[] {
             new BuiltinPreset(0, "均衡默认", "Balanced",    0xFF00D4FF, def),

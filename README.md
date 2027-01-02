@@ -1,6 +1,6 @@
 # A8++ MassiveRace
 
-**v3.1.1 — 10,000+ Cars & Bikes On-Screen, Real-Time 3D Range-Sphere Preview & Anti-Auto-Pause!**
+**v3.2.0 — 1-Draw-Call Ultra-Far Proxy Super-Batching (Cars & Bikes), Far Bike Culling, Full-Bike CPU Overhaul & In-Game Save Button!**
 
 An open-source LSPosed native tuning & massive-race engine module for **Asphalt 8++ v4.0.0** (`com.gameloft.asphalt8plusplus`, ARM64 / `arm64-v8a`), scaling the engine from 8 racers up to **10,000+ racers (up to 16,384 tracked AI + 4,096 live traffic cars)** with an independent **GLES 3.1 GPU Instancing renderer**, full-resolution track & vehicle visuals (`texLod = 0`), custom Quick Race overrides, dynamic multi-digit HUD ranks, live 3D distance-range preview spheres, and a bilingual (EN / 简体中文) tuning GUI & in-game floating overlay.
 
@@ -12,7 +12,23 @@ An open-source LSPosed native tuning & massive-race engine module for **Asphalt 
 
 ---
 
-## What's New in v3.1.1
+## What's New in v3.2.0
+
+- **1-Draw-Call Ultra-Far Proxy Super-Batching (`jni/a8pp_car_proxy.h`, `a8pp_car_pipeline.h`, `a8pp_car_renderer.h`)**
+  - Collapses all distant cars across all 281+ models beyond `gpu_proxy_dist_m` (default `250 m`) into **1 single `glDrawElementsInstanced` draw call** (~0.02 ms for 9,900+ vehicles!) and all distant motorbikes into **1 dedicated sportbike proxy draw call** (~0.016 ms for 8,000+ bikes!).
+  - Uses custom untextured low-poly racing-car (44 tris) and sportbike (36 tris) silhouette meshes scaled per model from `MeshDef` local AABBs, with **zero-stall async 2×1 FBO+PBO 8×8 diffuse/mask panel sampling** (filtering out dark tires/grilles/gutters), exact `giAreaColor` / `giAreaParams` / `ambientIntensity` / `reflectionParams` shading, and full `MRT linearZ` + `GLOBAL_CC` support.
+  - Strictly filters off-screen vehicles (`in_frustum`) from instancing/proxy batches and spreads camera-anchor vehicles across the entire frustum to eliminate `view=0` fallback spikes when panning FreeCam across hills or empty sky.
+- **Far Motorbike Distance Culling & All-Bike CPU/GPU Overhaul (`jni/a8pp_1024_engine.h`, `a8pp_update_fast.h`)**
+  - Added independent **`bike_cull_dist_m`** (`0..2000 m`, default `220 m`, `0 = Off`) to completely hide sub-pixel non-physical distant motorbikes without consuming `max_vis_cars` budget.
+  - Extended `FastUpdate::sound` and `FastUpdate::setup` multi-core fast paths to `BikeEntity` (`+0x4d8` interface / `+0x4e8` visual), saving ~3 ms/frame CPU on massive bike packs.
+  - Skips the 3 heavy rider skeletal/state-machine/IK solvers in `BikeVisualImpl::Update` whenever a bike's rider is hidden, and tightens rail-bike rider hiding from `140 m` down to `max(80 m, lod2_dist_m)` (physical bikes `105 m`), unlocking mid-range bike GPU instancing and cutting skinned-rider triangle load by ~70%.
+- **Three Independent Distance Knobs + 3D Range Spheres & Feature Promotion**
+  - Promoted **Physics Refresh Rate**, **Multi-Core Worker Pool**, and **3D GPU Instancing** out of *Experimental* into standard production settings.
+  - Exposed **GPU Instancing Min Distance (`[76]`)**, **Far Vehicle Proxy Batch Distance (`[80]`)**, and **Far Motorbike Cull Distance (`[81]`)** as three independent live-tunable sliders with paired **3D holographic range preview spheres** (now 15 distance params across **82 engine parameters**).
+- **In-Game Floating Overlay "Save Config" Button (`InGameOverlay.java`)**
+  - Added a **Save** button directly to the left of **Restart Game** in the floating overlay's pinned bottom bar (matching the companion App's `1 : 2.2` layout and cyan-bordered style), immediately persisting engine & race config and auto-updating the active custom preset.
+
+## Highlights from v3.1.1
 
 - **In-Game System Back Key Pause Fix**: Removed the misidentified `GS_InGame` `OnBackKey` vtable hooks (`0x02800b40` / `0x0280b170`) that were suppressing manual Back-key pausing during a race, while keeping OS auto-pause suppression (`GameApp::OnSuspend`) fully intact.
 
@@ -56,7 +72,7 @@ An open-source LSPosed native tuning & massive-race engine module for **Asphalt 
 - **Dynamic Floating HUD & Post-Race Leaderboard (`jni/a8pp_hud_ext.h`, `jni/a8pp_leaderboard.h`)**
   - Supports dynamic multi-digit golden rank markers beyond 32 racers (`1..999999+`) and prevents post-race leaderboard freezes.
 - **Bilingual Tuning Console (`java/src/com/a8pp/racetweaks/`)**
-  - **80 engine config parameters** grouped into categories with swipeable tabs, built-in & custom user presets, 1-tap Undo, bilingual search, in-game live floating overlay with 3D range preview, and 1-tap force-stop & relaunch.
+  - **82 engine config parameters** grouped into categories with swipeable tabs, built-in & custom user presets, 1-tap Undo, bilingual search, in-game live floating overlay with 3D range preview, and 1-tap save / force-stop & relaunch.
   - Automatic language detection (`Follow System` / `English` / `简体中文`) with an instant top-bar switcher.
 
 > [!NOTE]
@@ -95,7 +111,7 @@ Note: Java bytecode is compiled with `d8 --no-desugaring --min-api 21`, so avoid
 
 # A8++ MassiveRace（中文说明）
 
-**v3.1.1 —— 万人汽车/摩托同屏、悬浮窗实时 3D 范围指示球 & 防系统自动暂停！**
+**v3.2.0 —— 远景全车型 1-Draw-Call 代理超级合批（汽车+摩托）、远景摩托剔除、全摩托 CPU/骑手深度优化 & 悬浮窗快捷保存！**
 
 面向 **Asphalt 8++ v4.0.0**（`com.gameloft.asphalt8plusplus`，ARM64）开源的 LSPosed 原生引擎优化与超大规模赛事控制台模块，将原生 8 车引擎深度扩展至 **10,000+ 人同屏（最高支持 16,384 辆参赛车 + 4,096 辆在场路人车）**，内置独立 **GLES 3.1 GPU 实例化渲染器**、完整保留原版 281+ 全车型与全分辨率贴图（`texLod = 0`）、无限制快速比赛参数修改、动态多位数头顶名次标、局内 3D 距离指示球，以及中英双语图形控制台与局内实时悬浮窗。
 
@@ -104,6 +120,22 @@ Note: Java bytecode is compiled with `d8 --no-desugaring --min-api 21`, so avoid
 > - **当前版本需要 Root + LSPosed 环境**。请勿在 Issue / 评论区询问如何 Root，作者不负责解决 Root 问题。
 > - **无 Root 版本正在开发中。**
 > - 欢迎社区开发者 **Fork 本仓库源码** 自行开发无 Root 版本（如适配 LSPatch、`ContentProvider` 配置通道或直装注入版）以及添加更多新功能，欢迎提交 Pull Request！
+
+## v3.2.0 核心更新
+
+- **远景全车型 1-Draw-Call 代理超级合批（`jni/a8pp_car_proxy.h`、`a8pp_car_pipeline.h`、`a8pp_car_renderer.h`）**
+  - 超过 **远景车辆代理合批距离**（`gpu_proxy_dist_m`，默认 `250 m`）的所有远景汽车（跨全部 281+ 车型）合并为 **1 次 `glDrawElementsInstanced` 绘制**（实测 9,920 辆汽车仅 **0.020 ms**！），所有远景摩托车合并为 **1 次独立跑车摩托代理绘制**（实测 8,029 辆摩托仅 **0.016 ms**！）。
+  - 内置流线汽车（44 三角形）与跑车摩托（36 三角形）无贴图轮廓代理，按各车型 `MeshDef` 真实局部 AABB 等比缩放；通过**零卡顿异步 2×1 FBO+PBO 8×8 网格采色**精准提取车身漆面/涂装主色（自动剔除黑轮胎、进气格栅与 UV 缝隙），完整对齐原版 `giAreaColor / giAreaParams / ambientIntensity / reflectionParams` 光照及 `MRT linearZ / GLOBAL_CC`。
+  - 实例化/代理通道严格过滤视锥外车辆，并在视锥内跨车阵均匀分散采样相机锚点，彻底根治自由视角转镜头/跨山体时的 `view=0` 回滚掉帧。
+- **远景摩托车完全剔除 & 全摩托 CPU/骑手骨骼深度优化（`jni/a8pp_1024_engine.h`、`a8pp_update_fast.h`）**
+  - 新增独立的 **远景摩托车剔除距离**（`bike_cull_dist_m`，默认 `220 m`，`0 = 不隐藏`），超出距离的非物理摩托彻底隐藏且不占 `max_vis_cars` 名额。
+  - 为 `FastUpdate::sound` 与 `FastUpdate::setup` 补齐 `BikeEntity`（`+0x4d8` 接口 / `+0x4e8` 视觉）多核快路支持，万人全摩托每帧直降约 **3 ms** CPU 开销。
+  - 远景/实例化/代理摩托隐藏骑手后自动跳过 `BikeVisualImpl::Update` 中的骑手骨骼动画、状态机与压弯 IK 三连（自由视角 `PostUpdate` 再降 **4.4 ms**），并将轨道摩托骑手隐藏线从 `140 m` 收紧至 `max(80 m, lod2_dist_m)`（物理摩托 `105 m`），释放中景摩托 GPU 实例化并砍掉约 70% 蒙皮骑手三角形负载。
+- **三项独立距离参数、3D 指示球联动 & 稳定功能转正**
+  - **物理刷新率**、**多核并行加速**与 **3D GPU 实例化** 正式移出“实验性”标签。
+  - **GPU 实例化最小生效距离（`[76]`）**、**远景车辆代理合批距离（`[80]`）**、**远景摩托车剔除距离（`[81]`）** 作为三项独立实时参数并排提供，均支持悬浮窗 3D 全息范围指示球预览（总引擎参数扩展至 **82 项**）。
+- **悬浮窗底栏新增「保存配置」按钮（`InGameOverlay.java`）**
+  - 在局内悬浮窗「⚡ 重启游戏」左侧新增与伴侣 App 相同布局（`1 : 2.2`）和青色描边样式的 **「保存配置」** 按钮，点击立即持久化引擎/赛事参数并自动覆写更新当前激活的自定义预设。
 
 ## v3.1.1 修复更新
 
@@ -137,7 +169,7 @@ Note: Java bytecode is compiled with `d8 --no-desugaring --min-api 21`, so avoid
 - **万人三层优化引擎**：保留全部 281+ 车型与原版高清画质（`texLod = 0`），结合 Bullet 实车物理气泡、轻量轨道车调度、真六面视锥裁剪、多级 LOD、无碰撞近身平滑渐隐与特效预算，突破老引擎人数天花板。
 - **快速比赛自由改参**：自定义车手数量（`1..16384`）、圈数、毫秒级小数淘汰时间（如 `0.1s` / `0.333s`）、撞毁目标数、交通车密度（`1..8192+`）与 AI 车型筛选；支持在独立控制台 App、**局内实时悬浮窗**或**游戏内快速比赛界面长按右下角 Select 按钮**调节。
 - **HUD 与结算修复**：支持超过 32 名车手的动态金字悬浮名次标（`1..999999+`）及万人完赛排行榜防卡死。
-- **中英双语控制台**：提供 **80 项引擎参数**实时调节、滑动分类页签、内置与自定义预设管理、一键撤回、中英文混合搜索、局内 3D 距离指示球预览、一键强退重启，支持顶部一键切换语言（跟随系统 / 简体中文 / English）。
+- **中英双语控制台**：提供 **82 项引擎参数**实时调节、滑动分类页签、内置与自定义预设管理、一键撤回、中英文混合搜索、局内 3D 距离指示球预览、快捷保存配置与一键强退重启，支持顶部一键切换语言（跟随系统 / 简体中文 / English）。
 
 > [!NOTE]
 > **单机限定与防联机开挂说明**

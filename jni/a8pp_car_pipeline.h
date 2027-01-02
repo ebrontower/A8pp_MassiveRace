@@ -81,6 +81,22 @@ struct GLES {
     decltype(&glDepthMask) DepthMask;
     decltype(&glDepthFunc) DepthFunc;
     decltype(&glDrawElementsInstanced) DrawElementsInstanced;
+    // Optional GLES 3.0 probe functions for async 2x1 diffuse/mask average color sampling
+    decltype(&glGenFramebuffers) GenFramebuffers;
+    decltype(&glDeleteFramebuffers) DeleteFramebuffers;
+    decltype(&glBindFramebuffer) BindFramebuffer;
+    decltype(&glFramebufferTexture2D) FramebufferTexture2D;
+    decltype(&glGenTextures) GenTextures;
+    decltype(&glDeleteTextures) DeleteTextures;
+    decltype(&glTexImage2D) TexImage2D;
+    decltype(&glTexParameteri) TexParameteri;
+    decltype(&glViewport) Viewport;
+    decltype(&glReadPixels) ReadPixels;
+    decltype(&glDrawArrays) DrawArrays;
+    decltype(&glDrawBuffers) DrawBuffers;
+    decltype(&glMapBufferRange) MapBufferRange;
+    decltype(&glUnmapBuffer) UnmapBuffer;
+    bool probeReady;
     bool load() {
         auto* egl=dlopen("libEGL.so",RTLD_LAZY);
         auto* gl=dlopen("libGLESv3.so",RTLD_LAZY);
@@ -157,6 +173,15 @@ struct GLES {
         IC_GL(DepthFunc);
         IC_GL(DrawElementsInstanced);
 #undef IC_GL
+#define IC_GL_OPT(name) (name=(decltype(name))dlsym(gl,"gl" #name))
+        probeReady = IC_GL_OPT(GenFramebuffers) && IC_GL_OPT(DeleteFramebuffers) &&
+                     IC_GL_OPT(BindFramebuffer) && IC_GL_OPT(FramebufferTexture2D) &&
+                     IC_GL_OPT(GenTextures) && IC_GL_OPT(DeleteTextures) &&
+                     IC_GL_OPT(TexImage2D) && IC_GL_OPT(TexParameteri) &&
+                     IC_GL_OPT(Viewport) && IC_GL_OPT(ReadPixels) &&
+                     IC_GL_OPT(DrawArrays) && IC_GL_OPT(DrawBuffers) &&
+                     IC_GL_OPT(MapBufferRange) && IC_GL_OPT(UnmapBuffer);
+#undef IC_GL_OPT
         return true;
     }
     GLint get(GLenum k) const { GLint v=0; GetIntegerv(k,&v); return v; }
@@ -379,6 +404,7 @@ struct Stream {
 struct Batch {
     uint64_t key;
     char *geom,*pass,*prog;
+    void *modelDef;
     GLuint vao,ibo,tex[NS],sam[NS];
     int cull,front,depthFunc;
     unsigned requiredTag,excludedTag;
@@ -529,12 +555,14 @@ static bool world(void* root,char* node,char* part,Mat& m,Binding& bind,bool cap
     }
     return m.x[3]==0 && m.x[7]==0 && m.x[11]==0 && m.x[15]==1;
 }
+static void proxy_purge(bool canDelete);
 static void purge(bool canDelete) {
     for(unsigned i=1;i<=nb;i++) if(canDelete && batches[i].vao) gl.DeleteVertexArrays(1,&batches[i].vao);
     for(unsigned i=0;i<np;i++) if(canDelete && pipes[i].program) gl.DeleteProgram(pipes[i].program);
     if (canDelete && vbo) gl.DeleteBuffers(1,&vbo);
     if (canDelete && trafficVbo) gl.DeleteBuffers(1,&trafficVbo);
     trafficVbo=0;
+    proxy_purge(canDelete);
     memset(batches,0,(nb+1)*sizeof(Batch)); memset(bmap,0,sizeof(bmap));
     memset(assets,0,sizeof(assets)); memset(pipes,0,sizeof(pipes));
     bindingCount=np=nb=vbo=0;
@@ -792,6 +820,7 @@ struct Stats {
     unsigned trafPlanned,trafCars,trafParts,trafBatches,trafRegistered,trafGL,trafFallback,trafDrops;
     unsigned trafGate,trafShape,trafFlags,trafPipe,trafWorldGL,trafMat[Reasons];
     unsigned reused,cacheHits,cacheMiss,nativePose;
+    unsigned proxyEligible,proxyPlanned,proxyCarPlanned,proxyBikePlanned,proxyCars,proxyBikes;
     uint64_t prep,draw,scan,mt,pack,up,trafUs;
     int reason,gt;
     bool sync,view,finished,needGlobalCC;
@@ -799,6 +828,7 @@ struct Stats {
 static Stats st;
 static Target target;
 static View view;
+static int anchorDepthFunc=GL_LEQUAL;
 static bool enabled,armed,resetPending,healthy,abortFrame;
 static thread_local bool collecting,mainQueue,insideTask,insideFlush;
 static void* renderer;
@@ -806,13 +836,14 @@ static unsigned pending;
 static Instance packed[MaxParts];
 static unsigned order[MaxBatch];
 static unsigned backup[MaxCars];
-static unsigned (*replay)(unsigned*,unsigned);
+static unsigned (*replay)(unsigned*,unsigned,unsigned*,unsigned);
 static uint64_t reportTime, retryAt;
 static unsigned misses;
 static bool logFrame;
 static Raster carRaster;
 static void main_scene();
 #include "a8pp_traffic_inst.h"
+#include "a8pp_car_proxy.h"
 static void report_target(const char* phase,const Target& t,const Probe& q,int shaderMrt) {
     IC_LOG("target %s %s fbo=%d status=%x color=%d depth=%d second=%d bits=%d draw=%x/%x extra=%x mrt=%d shaderMrt=%d vp=%d,%d,%d,%d stencil=%d polygon=%d atoc=%d scissor=%d discard=%d prior=%x error=%x depthError=%x",
         phase,q.failure?q.failure:"ok",t.fbo,q.status,t.color,t.depth,t.second,t.bits,
@@ -915,6 +946,7 @@ static void submitted(void* r,void* info,size_t o,size_t t,unsigned ok,float alp
     if(!b.geom) {
         b.traffic=traffic;
         b.geom=g; b.pass=m.p; b.prog=at<char*>(item,0x220);
+        b.modelDef=traffic?nullptr:at<void*>(model,0x40);
         b.len=m.length; b.state=state; b.indices=n;
         b.requiredTag=at<unsigned>(at<char*>(live,0x130),8);
         b.excludedTag=excluded;
@@ -1045,6 +1077,7 @@ static void captured(void* g,void* info,void* mat,unsigned pass,void* prog) {
             return;
         }
         if(logFrame) report_target("accepted",target,q,p.mrt);
+        anchorDepthFunc=depthFunc;
         st.view=true;
     }
     if(p.mrt!=target.mrt()) { ++st.rejected[7];return; }
@@ -1095,7 +1128,10 @@ static void captured(void* g,void* info,void* mat,unsigned pass,void* prog) {
     if(b.traffic) {
         trafficProof[id]->verified=b.generation;
         ++st.trafGL;
-    } else snapshots[id].get((char*)mat,b,true);
+    } else {
+        snapshots[id].get((char*)mat,b,true);
+        if(b.modelDef && b.tex[0] && b.tex[1]) proxy_register_textures(b.modelDef,b.tex[0],b.tex[1]);
+    }
     if(pending) --pending;
     ++st.ready;
 }
@@ -1197,6 +1233,14 @@ static bool draw() {
     }
     GLenum err=gl.GetError();
     if(err) { IC_LOG("draw error=%x",err); st.reason=5;resetPending=true;return false; }
+    proxy_step_probes();
+    if(st.proxyPlanned) {
+        if(!draw_proxy(st.proxyCarPlanned,st.proxyBikePlanned,anchorDepthFunc)) {
+            st.reason=5; resetPending=true; return false;
+        }
+        err=gl.GetError();
+        if(err) { IC_LOG("proxy draw error=%x",err); st.reason=5;resetPending=true;return false; }
+    }
     return true;
 }
 using Queue=void(*)(void*,void*,void*,unsigned);
@@ -1215,11 +1259,12 @@ static uint32_t task_execute(void* task) {
 }
 static void recover() {
     st.trafFallback=st.trafPlanned;
-    st.fallback+=st.planned+st.trafPlanned;
-    unsigned n=replay(backup,st.planned);
-    st.dropped=st.planned+st.trafPlanned-n;
+    const unsigned expected=st.planned+st.proxyPlanned+st.trafPlanned;
+    st.fallback+=expected;
+    unsigned n=replay(backup,st.planned,proxyBackup,st.proxyPlanned);
+    st.dropped=expected>n?expected-n:0;
     st.finished=true;
-    if(st.dropped) IC_LOG("URGENT replay expected=%u submitted=%u",st.planned+st.trafPlanned,n);
+    if(st.dropped) IC_LOG("URGENT replay expected=%u submitted=%u",expected,n);
 }
 // BL at 1c00818. Same-thread checkpoint, before 33e8, callbacks and
 // transparent queue. No deferred task ever references our frame memory.
@@ -1231,8 +1276,8 @@ static void first_queue(void* r,void* q,void* cmp,unsigned sort) {
     mainQueue=false;
     healthy=st.sync && st.view && !abortFrame;
     uint64_t ts=now_us();
-    if(st.planned || st.trafPlanned) {
-        if(draw()) { st.cars=st.planned; st.trafCars=st.trafPlanned; st.finished=true; }
+    if(st.planned || st.trafPlanned || st.proxyPlanned) {
+        if(draw()) { st.cars=st.planned; st.proxyCars=st.proxyCarPlanned; st.proxyBikes=st.proxyBikePlanned; st.trafCars=st.trafPlanned; st.finished=true; }
         else {
             healthy=false;
             recover();
@@ -1252,7 +1297,7 @@ static void main_scene() {
     if(ptr && *ptr && at<uintptr_t>(*ptr,0)==base+0x28a0278) renderer=*ptr;
 }
 static void emergency() {
-    if(!(st.planned || st.trafPlanned) || st.finished) return;
+    if(!(st.planned || st.trafPlanned || st.proxyPlanned) || st.finished) return;
     healthy=false;
     st.reason=7;
     main_scene();
@@ -1269,7 +1314,7 @@ struct FlushScope {
         insideFlush=collecting && !st.finished && r && r==renderer;
         if(!insideFlush) return;
         if(vector_size(r,0x80)) abortFrame=true;
-        if((st.planned || st.trafPlanned) && (vector_size(r,0x80) || !vector_size(r,0x33d0) ||
+        if((st.planned || st.trafPlanned || st.proxyPlanned) && (vector_size(r,0x80) || !vector_size(r,0x33d0) ||
              (at<unsigned char>(r,0x33c8) && at<unsigned>(r,0x260)>1))) {
             st.reason=6; healthy=false;recover();
         } else if(st.trafPlanned) {
@@ -1277,8 +1322,13 @@ struct FlushScope {
             if(!upload_traffic()) { st.reason=9; healthy=false;recover(); }
             st.trafUs+=now_us()-ts;
         }
-        if(!st.finished) for(unsigned i=0;i<st.batches+st.trafBatches;i++) {
-            if(pipes[batches[order[i]].pipe].cc) { st.needGlobalCC=true; break; }
+        if(!st.finished) {
+            for(unsigned i=0;i<st.batches+st.trafBatches;i++) {
+                if(pipes[batches[order[i]].pipe].cc) { st.needGlobalCC=true; break; }
+            }
+            if(!st.needGlobalCC && st.proxyPlanned) {
+                for(unsigned k=0;k<np;k++) if(pipes[k].cc) { st.needGlobalCC=true; break; }
+            }
         }
     }
     ~FlushScope(){ if(insideFlush && !previous) emergency(); insideFlush=previous;}
@@ -1298,17 +1348,17 @@ static bool racer_request(const EngineConfig& ec,CameraMode mode,bool started,bo
 static bool in_range(float d2,int meters) {
     return isfinite(d2) && d2>=float(meters)*float(meters);
 }
-static bool start(bool want,uint64_t ms,bool traffic,CameraMode mode,int meters) {
+static bool start(bool want,uint64_t ms,bool traffic,CameraMode mode,int meters,int proxyMeters=0) {
     collecting=armed=false;
-    if(mode!=cameraMode || want!=racerEnabled || meters!=minDist) {
+    if(mode!=cameraMode || want!=racerEnabled || meters!=minDist || proxyMeters!=proxyDist) {
         // A different camera must prove its main pass before we divert entities.
         if(mode!=cameraMode) healthy=false;
         if(ctx && retryAt) retryAt=0; // keep capability failures (ctx == nullptr)
         misses=0; reportTime=0;
-        cameraMode=mode; minDist=meters;
+        cameraMode=mode; minDist=meters; proxyDist=proxyMeters;
     }
     if(racerEnabled && !want && !traffic)
-        IC_LOG("cam=%s racers=0 minDist=%dm native only",camera_name(mode),meters);
+        IC_LOG("cam=%s racers=0 minDist=%dm proxyDist=%dm native only",camera_name(mode),meters,proxyMeters);
     racerEnabled=want;
     trafficEnabled=traffic && base && at<unsigned>((void*)base,0x1bbc5fc)==0xd10183ff;
     if(!enabled || (!want && !trafficEnabled)) {
@@ -1348,10 +1398,10 @@ static bool start(bool want,uint64_t ms,bool traffic,CameraMode mode,int meters)
     return true;
 }
 static bool failed_work(const Stats& s,bool ok) {
-    if(s.cars || s.trafCars || s.ready || (ok && !s.planned && !s.trafPlanned)) return false;
+    if(s.cars || s.proxyCars || s.proxyBikes || s.trafCars || s.ready || (ok && !s.planned && !s.proxyPlanned && !s.trafPlanned)) return false;
     // Empty views, fading packs, camera cuts and missing keyframes are
     // ordinary. Back off only after actual failures on candidate frames.
-    if(!s.eligible && !s.planned && !s.trafEligible && !s.trafPlanned && !s.trafRegistered) return false;
+    if(!s.eligible && !s.planned && !s.proxyEligible && !s.proxyPlanned && !s.trafEligible && !s.trafPlanned && !s.trafRegistered) return false;
     return s.reason || s.rejected[5] || s.rejected[6] || s.rejected[7] ||
         s.rejected[8] || s.rejected[9] || (s.matching && !s.sync);
 }
@@ -1366,28 +1416,31 @@ static void finish(unsigned total) {
     }
     if(logFrame || st.dropped || (st.fallback && frame%30==0)) {
         unsigned ready=0;for(unsigned i=1;i<=nb;i++)ready+=!!batches[i].vao && !batches[i].blocked;
-        IC_LOG("prep(scan/mt/pack/up)=%.3f/%.3f/%.3f/%.3f cache(hit/cold)=%u/%u regReuse=%u traf(elig/inst/nat/bat)=%u/%u/%u/%u traf(reg/gl/phys/mat/wait/matrix/fallback/drop)=%u/%u/%u/%u/%u/%u/%u/%u trafUpMs=%.3f traf(tag/model)=%u/%u cam=%s racers=%d minDist=%dm nativePose=%u misses=%u",
+        IC_LOG("prep(scan/mt/pack/up)=%.3f/%.3f/%.3f/%.3f cache(hit/cold)=%u/%u regReuse=%u traf(elig/inst/nat/bat)=%u/%u/%u/%u traf(reg/gl/phys/mat/wait/matrix/fallback/drop)=%u/%u/%u/%u/%u/%u/%u/%u trafUpMs=%.3f traf(tag/model)=%u/%u cam=%s racers=%d minDist=%dm proxyDist=%dm nativePose=%u misses=%u",
             st.scan*.001,st.mt*.001,st.pack*.001,st.up*.001,st.cacheHits,st.cacheMiss,st.reused,
             st.trafEligible,st.trafCars,st.trafTotal-st.trafCars,st.trafCars?st.trafBatches:0,
             st.trafRegistered,st.trafGL,st.trafPhysical,st.trafMaterial,st.trafWaiting,st.trafMatrix,
             st.trafFallback,st.trafDrops,st.trafUs*.001,st.trafTagged,st.trafTotal,
-            camera_name(cameraMode),racerEnabled,minDist,st.nativePose,misses);
+            camera_name(cameraMode),racerEnabled,minDist,proxyDist,st.nativePose,misses);
         if(trafficEnabled)
             IC_LOG("traffic reject(gate/shape/flags/pipe/worldGL)=%u/%u/%u/%u/%u mat(geom/pass/data/tex/layout/extra)=%u/%u/%u/%u/%u/%u parts=%u",
                    st.trafGate,st.trafShape,st.trafFlags,st.trafPipe,st.trafWorldGL,
                    st.trafMat[0],st.trafMat[1],st.trafMat[2],st.trafMat[3],st.trafMat[4],st.trafMat[5],st.trafParts);
-        IC_LOG("drawCalls=%u twoPass=%u mat(geom/pass/data/tex/layout/extra)=%u/%u/%u/%u/%u/%u world(root/path/matrix/bind)=%u/%u/%u/%u",
-               st.commands,st.twoPass,st.mat[0],st.mat[1],st.mat[2],st.mat[3],st.mat[4],st.mat[5],
+        IC_LOG("drawCalls=%u twoPass=%u proxy(elig/cars/bikes/models/probed)=%u/%u/%u/%u/%u mat(geom/pass/data/tex/layout/extra)=%u/%u/%u/%u/%u/%u world(root/path/matrix/bind)=%u/%u/%u/%u",
+               st.commands,st.twoPass,st.proxyEligible,st.proxyCars,st.proxyBikes,proxyModelCount,proxyModelsProbed,
+               st.mat[0],st.mat[1],st.mat[2],st.mat[3],st.mat[4],st.mat[5],
                st.badRoot,st.badPath,st.badMatrix,st.badBinding);
-        IC_LOG("eligible=%u instCars=%u instParts=%u nativeCars=%u batches=%u tris=%u prepMs=%.3f drawMs=%.3f fallback=%u dropped=%u reason=%d GT=%d sync=%d tasks=%u view=%d FBO=%d color=%d depth=%d bits=%d mrt=%d ready=%u/%u reg=%u match=%u reject(mat/state/world/range/copy/gl/pipe/view/vao/worldGL)=%u/%u/%u/%u/%u/%u/%u/%u/%u/%u",
-            st.eligible,st.cars,st.cars?st.parts:0,total>=st.cars?total-st.cars:0,st.cars?st.batches:0,
-            st.cars?st.tris:0,st.prep*.001,st.draw*.001,st.fallback,st.dropped,st.reason,st.gt,
+        const unsigned totalProxy=st.proxyCars+st.proxyBikes;
+        const unsigned totalInst=st.cars+totalProxy;
+        IC_LOG("eligible=%u instCars=%u instParts=%u proxyVeh=%u(%u+%u) nativeCars=%u batches=%u tris=%u prepMs=%.3f drawMs=%.3f fallback=%u dropped=%u reason=%d GT=%d sync=%d tasks=%u view=%d FBO=%d color=%d depth=%d bits=%d mrt=%d ready=%u/%u reg=%u match=%u reject(mat/state/world/range/copy/gl/pipe/view/vao/worldGL)=%u/%u/%u/%u/%u/%u/%u/%u/%u/%u",
+            st.eligible,st.cars,st.cars?st.parts:0,totalProxy,st.proxyCars,st.proxyBikes,total>=totalInst?total-totalInst:0,st.cars?st.batches:0,
+            (st.cars||totalProxy)?st.tris:0,st.prep*.001,st.draw*.001,st.fallback,st.dropped,st.reason,st.gt,
             st.sync,st.tasks,st.view,target.fbo,target.color,target.depth,target.bits,target.mrt(),ready,nb,st.registered,st.matching,
             st.rejected[0],st.rejected[1],st.rejected[2],st.rejected[3],st.rejected[4],st.rejected[5],st.rejected[6],st.rejected[7],st.rejected[8],st.rejected[9]);
     }
     collecting=armed=false;
 }
-static void install(uintptr_t b,bool dependencies,bool flushHook,unsigned (*fallback)(unsigned*,unsigned)) {
+static void install(uintptr_t b,bool dependencies,bool flushHook,unsigned (*fallback)(unsigned*,unsigned,unsigned*,unsigned)) {
     base=b; replay=fallback;
     auto ins=[b](unsigned off,unsigned word){return at<unsigned>((void*)b,off)==word;};
     if(ins(0x1bb6364,0x2d400821) && ins(0x602090,0xbd400020)) a8audit::hooks=1;

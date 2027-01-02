@@ -10,10 +10,18 @@ static bool on() {
         g_cur_race_mode==0 && a8cheat::is_singleplayer_allowed();
 }
 static bool layout() {
-    // b2e52c RTTI returns the +480 interface (not the visual object).
+    // b2e52c RTTI returns the +480 interface (Car); b2cebc returns +4d8 (Bike).
     return at<unsigned>((void*)g_base,0xb2e52c)==0x91120280 &&
         at<unsigned>((void*)g_base,0xb2f738)==0xf9400808 &&
         at<unsigned>((void*)g_base,0x446330)==0x3943a009;
+}
+static bool bike_fast_ok() {
+    return at<unsigned>((void*)g_base,0xb2cebc)==0x91136280 &&
+        at<uintptr_t>((void*)g_base,0x27e05f8+8)==g_base+0xb2ce64 &&
+        at<uintptr_t>((void*)g_base,0x27e05f8+0xa0)==g_base+0x4d81fc &&
+        at<uintptr_t>((void*)g_base,0x27e1138+0x48)==g_base+0xb2e044 &&
+        at<uintptr_t>((void*)g_base,0x27e1138+0xe0)==g_base+0xb2e0f8 &&
+        at<uintptr_t>((void*)g_base,0x27e1138+0x190)==g_base+0xb2e214;
 }
 template<class R,class... Args> static inline R call(void* obj,unsigned off,Args... args) {
     return ((R(*)(void*,Args...))at<void*>(at<void*>(obj,0),off))(obj,args...);
@@ -56,6 +64,7 @@ static void sound() {
     const bool full=lastBegin!=begin || n!=lastN || epoch!=g_roster_epoch ||
         lastFocus!=focus || g_sim_tick-lastTick!=1;
     lastBegin=begin; lastN=n; epoch=g_roster_epoch; lastFocus=focus; lastTick=g_sim_tick;
+    const bool bikeOk=bike_fast_ok();
     auto scan=[&](int,int lo,int hi) {
         for(int i=lo;i<hi;i++) {
             auto& item=soundRows[i];
@@ -66,11 +75,21 @@ static void sound() {
                 g_ai[item.idx].visual_epoch==item.visual;
             item.far=false;
             if(protected_racer(r) || r==focus) continue;
-            if(!reuse && (at<uintptr_t>(r,0)!=g_base+0x27e1390 ||
-                          at<uintptr_t>(r,0x480)!=g_base+0x27e1e70)) continue;
-            auto* v=at<char*>(r,0x490);
-            if(!v || (reuse ? v!=item.vis : (at<uintptr_t>(v,0)!=g_base+a8audit::CarVisualVT ||
-                                             at<void*>(v,0x1c8)!=r))) continue;
+            char* v=nullptr;
+            if(reuse) {
+                const bool isBike=g_ai[item.idx].is_bike!=0;
+                v=at<char*>(r,isBike?0x4e8:0x490);
+                if(!v || v!=item.vis) continue;
+            } else {
+                const uintptr_t rvt=at<uintptr_t>(r,0);
+                if(rvt==g_base+0x27e1390 && at<uintptr_t>(r,0x480)==g_base+0x27e1e70) {
+                    v=at<char*>(r,0x490);
+                    if(!v || at<uintptr_t>(v,0)!=g_base+a8audit::CarVisualVT || at<void*>(v,0x1c8)!=r) continue;
+                } else if(bikeOk && rvt==g_base+0x27e05f8 && at<uintptr_t>(r,0x4d8)==g_base+0x27e1138) {
+                    v=at<char*>(r,0x4e8);
+                    if(!v || at<uintptr_t>(v,0)!=g_base+OFF_BIKE_VT || at<void*>(v,0x1c8)!=r) continue;
+                } else continue;
+            }
             if(at<uint8_t>(v,0xe8)) continue;
             auto* m=at<char*>(v,0x40);
             if(!m) continue;
@@ -280,8 +299,8 @@ struct Ref {
     uint8_t visible;
     bool standard;
     uint8_t shadow,refl;
-    void sample(char* r,char* v,unsigned lockS,unsigned lockR) {
-        object=r+0x480; vis=v; visible=r[0x96];
+    void sample(char* r,char* v,unsigned ifaceOff,unsigned lockS,unsigned lockR) {
+        object=r+ifaceOff; vis=v; visible=r[0x96];
         shadow=lockS?2:at<uint8_t>(v,0xe9);
         refl=lockR?2:at<uint8_t>(v,0xf3);
         standard=!v[0x268] && !v[0x269] && !v[0x26a] && !v[0xea] && !v[0xeb] &&
@@ -334,13 +353,22 @@ static void camera_row(Row& row,const Vec3f& p,const Vec3f& origin,const Vec3f& 
     row.distance=x*x+y*y+z*z;
     row.front=x*forward.x+y*forward.y+z*forward.z>0.f;
 }
-static char* plain_visual(char* r,char* focus) {
-    if(r==focus || protected_racer(r) ||
-       at<uintptr_t>(r,0)!=g_base+0x27e1390 || at<uintptr_t>(r,0x480)!=g_base+0x27e1e70)
+static char* plain_visual(char* r,char* focus,bool bikeOk,unsigned& ifaceOff) {
+    if(r==focus || protected_racer(r)) return nullptr;
+    const uintptr_t rvt=at<uintptr_t>(r,0);
+    if(rvt==g_base+0x27e1390 && at<uintptr_t>(r,0x480)==g_base+0x27e1e70) {
+        char* v=at<char*>(r,0x490);
+        if(v && at<uintptr_t>(v,0)==g_base+a8audit::CarVisualVT &&
+           at<void*>(v,0x1c8)==r && at<void*>(v,0xc8)) { ifaceOff=0x480; return v; }
         return nullptr;
-    char* v=at<char*>(r,0x490);
-    return v && at<uintptr_t>(v,0)==g_base+a8audit::CarVisualVT &&
-           at<void*>(v,0x1c8)==r && at<void*>(v,0xc8) ? v : nullptr;
+    }
+    if(bikeOk && rvt==g_base+0x27e05f8 && at<uintptr_t>(r,0x4d8)==g_base+0x27e1138) {
+        char* v=at<char*>(r,0x4e8);
+        if(v && at<uintptr_t>(v,0)==g_base+OFF_BIKE_VT &&
+           at<void*>(v,0x1c8)==r && at<void*>(v,0xc8)) { ifaceOff=0x4d8; return v; }
+        return nullptr;
+    }
+    return nullptr;
 }
 static void setup(void* manager) {
 #pragma clang fp contract(off)
@@ -367,6 +395,7 @@ static void setup(void* manager) {
     // Match separate FMUL/FADD in 549fdc..54a03c for ties and near-plane rows.
     const Vec3f origin=at<Vec3f>(cam,0x20), forward=at<Vec3f>(cam,0x40);
     auto* focus=at<char*>(manager,0x20);
+    const bool bikeOk=bike_fast_ok();
     struct alignas(64) Counts { unsigned a,b,missing; };
     Counts sums[a8mt::MAX_THREADS]={};
     auto gather=[&](int tid,int lo,int hi) {
@@ -374,13 +403,14 @@ static void setup(void* manager) {
         for(int i=lo;i<hi;i++) {
             auto& row=begin[i];
             auto* r=row.racer;
-            auto* v=plain_visual(r,focus);
+            unsigned ifaceOff=0x480;
+            auto* v=plain_visual(r,focus,bikeOk,ifaceOff);
             if(!v) { refs[i]={}; ++sum.missing; continue; }
             // 4d81fc is a pure address getter. All virtual calls stay on GT.
             if(i) camera_row(row,at<Vec3f>(r,0x48),origin,forward);
             auto* flags=at<char*>(v,0xc8);
             unsigned lockS=flags[0x2b9]&1, lockR=flags[0x2ba]&1;
-            refs[i].sample(r,v,lockS,lockR);
+            refs[i].sample(r,v,ifaceOff,lockS,lockR);
             sum.a+=lockS; sum.b+=lockR;
         }
     };
@@ -405,11 +435,12 @@ static void setup(void* manager) {
         // Counts are order invariant, references are not.
         for(unsigned i=0;i<n;i++) {
             char* r=begin[i].racer;
-            char* v=plain_visual(r,focus);
+            unsigned ifaceOff=0x480;
+            char* v=plain_visual(r,focus,bikeOk,ifaceOff);
             refs[i]={};
             if(v) {
                 auto* flags=at<char*>(v,0xc8);
-                refs[i].sample(r,v,flags[0x2b9]&1,flags[0x2ba]&1);
+                refs[i].sample(r,v,ifaceOff,flags[0x2b9]&1,flags[0x2ba]&1);
             }
         }
     }

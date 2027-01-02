@@ -16,7 +16,7 @@ public final class EngineConfigSchema {
     public static final String GAME_ENGINE_CFG      = GAME_CFG_DIR + "/a8pp_engine.cfg";
     public static final String GAME_PRESETS_SYNC    = GAME_CFG_DIR + "/a8pp_presets_overlay.json";
 
-    public static final int ENGINE_PARAM_COUNT = 80;
+    public static final int ENGINE_PARAM_COUNT = 82;
 
     // Quick Race preference keys (synced with a8pp_racetweaks.cfg)
     public static final String KEY_RACE_RACERS     = "race_racers";
@@ -70,7 +70,7 @@ public final class EngineConfigSchema {
 
     public static final String[] CATEGORY_SUBTITLES = {
         "最大渲染车辆数、最大视距、轨道车显示范围与波次",
-        "Bullet 实车物理上限、唤醒/退回距离、防重叠与实验性物理刷新率",
+        "Bullet 实车物理上限、唤醒/退回距离、防重叠与物理刷新率",
         "高模上限、LOD 距离、阴影/反射/氮气/车灯与通道开关",
         "头顶悬浮名次标、小地图全景/缩放、完赛排行榜与按钮延迟",
         "大赛事交通车上限、交通物理气泡与多车道散开",
@@ -82,7 +82,7 @@ public final class EngineConfigSchema {
 
     public static final String[] CATEGORY_SUBTITLES_EN = {
         "Max visible cars, draw horizon, rail display range & launch waves",
-        "Bullet rigid-body car cap, wake/demote range, separation & experimental Hz",
+        "Bullet rigid-body car cap, wake/demote range, separation & physics Hz",
         "High-poly cap, LOD distance, shadows/reflections/nitro/lights & passes",
         "Overhead rank markers, overview minimap & dot size, leaderboard & Next delay",
         "Large-race traffic cap, traffic physics bubble & multi-lane spread",
@@ -252,9 +252,9 @@ public final class EngineConfigSchema {
             "Crowd Lateral Separation", "Applies gentle lateral push to overlapping physical AI to reduce jams & blinking", "",
             true, 1, 0, 1, 1),
         new ParamDef(49, CAT_PHYSICS, "exp_phys_hz",
-            "物理刷新率", "⚠ 不稳定：调整 Bullet 物理世界固定步进频率（默认 60Hz；30Hz = 隔帧步进 + 引擎 60Hz 插值）。低于 60Hz 可能导致高速穿墙/穿地、滚筒飞坡异常或漂移手感改变", "Hz",
-            "Physics Refresh Rate", "⚠ Unstable: adjusts Bullet fixed physics step rate (default 60Hz; 30Hz = half-rate step + engine 60Hz interpolation). Below 60Hz may cause clipping, ramp glitches, or altered drift feel", "Hz",
-            false, 60, 15, 60, 5, true, false),
+            "物理刷新率", "调整 Bullet 物理世界固定步进频率（默认 60Hz；30Hz = 隔帧步进 + 引擎 60Hz 插值）。调低可大幅节省物理 CPU 开销，过低可能影响高速碰撞与漂移手感", "Hz",
+            "Physics Refresh Rate", "Adjusts Bullet fixed physics step rate (default 60Hz; 30Hz = half-rate step + engine 60Hz interpolation). Lower rates save physics CPU; very low rates may affect high-speed collisions or drift feel", "Hz",
+            false, 60, 15, 60, 5, false, false),
 
         // Group 3: Quality, LOD & FX (16..32)
         new ParamDef(16, CAT_QUALITY, "high_poly_ai_limit",
@@ -412,22 +412,30 @@ public final class EngineConfigSchema {
             "Write Diagnostics Log", "Logs FPS & loading timings to game directory a8pp_diag.log", "",
             true, 1, 0, 1, 1),
         new ParamDef(73, CAT_ADVANCED, "mt_worker_enabled",
-            "多核并行加速（实验）", "启用 3 个后台工作线程（共 4 核并行）处理远景车辆插值矩阵、视锥剔除、场景裁剪与渲染队列排序（避开主线程核心，空闲即休眠）", "",
-            "Multi-Core Worker Pool (Exp)", "Uses 3 background workers (+main = 4 cores, avoiding main thread's core) for parallel rail tween/node matrices, frustum culling, Scene::RenderPass pre-cull & RenderItem sorting", "",
-            true, 1, 0, 1, 1, true, false),
+            "多核并行加速", "启用 3 个后台工作线程（共 4 核并行）处理远景车辆插值矩阵、视锥剔除、场景裁剪与渲染队列排序（避开主线程核心，空闲即休眠）", "",
+            "Multi-Core Worker Pool", "Uses 3 background workers (+main = 4 cores, avoiding main thread's core) for parallel rail tween/node matrices, frustum culling, Scene::RenderPass pre-cull & RenderItem sorting", "",
+            true, 1, 0, 1, 1, false, false),
         new ParamDef(74, CAT_ADVANCED, "gpu_instancing",
-            "3D GPU 实例化总开关（实验）", "批量绘制符合条件的参赛车和路人车。关闭后所有视角恢复原生绘制，局内实时生效。", "",
-            "3D GPU Instancing (Experimental)", "Batch eligible racers and traffic. Turn off to restore native drawing in all views. Applies live.", "",
-            true, 1, 0, 1, 1, true, false),
+            "3D GPU 实例化总开关", "批量绘制符合条件的参赛车和路人车。关闭后所有视角恢复原生绘制，局内实时生效。", "",
+            "3D GPU Instancing", "Batch eligible racers and traffic. Turn off to restore native drawing in all views. Applies live.", "",
+            true, 1, 0, 1, 1, false, false),
 
         new ParamDef(75, CAT_ADVANCED, "gpu_inst_game_cam",
             "游戏与电影视角 GPU 实例化", "总开关开启时，允许竞速和电影镜头批量绘制参赛车。需要至少 32 辆 AI 且启用大规模比赛优化。局内实时生效，不影响自由视角和路人车。", "",
             "Race & Cinema Instancing", "With the master switch on, batch racers in race and cinematic views. Requires large-race mode and at least 32 AI. Applies live. Free camera and traffic are unaffected.", "",
-            true, 1, 0, 1, 1, true, false),
+            true, 1, 0, 1, 1, false, false),
         new ParamDef(76, CAT_ADVANCED, "gpu_inst_min_dist_m",
-            "GPU 实例化最小生效距离", "参赛车距当前镜头达到此距离才可批量绘制。竞速、电影和自由视角均实时生效。设为 0 仍保留物理车、近景高模和渐隐车的原生绘制。", "米",
+            "GPU 实例化最小生效距离", "参赛车距当前镜头达到此距离才可批量绘制。竞速、电影和自由视角均实时生效。设为 0 仍保留物理车、近景高模和渐隐车的原生绘制。", "m",
             "Minimum Instancing Distance", "Minimum racer distance from the active camera. Applies live in race, cinema and free camera. At 0 m, physics cars, high-detail models and fading cars still use native drawing.", "m",
-            false, 60, 0, 500, 5, true, false),
+            false, 60, 0, 500, 5, false, false),
+        new ParamDef(80, CAT_ADVANCED, "gpu_proxy_dist_m",
+            "远景车辆代理合批距离", "汽车与摩托车距当前镜头达到此距离后，分别合并为 1 次 Draw Call 的极简无贴图代理（保留原车涂装主色、真实车型比例与风挡/尾灯轮廓），大幅削减远景批次与 GPU/CPU 开销。0 = 关闭，局内实时生效。", "m",
+            "Far Vehicle Proxy Batch Distance", "Cars and motorbikes beyond this camera distance merge into single-draw-call untextured proxy meshes (one for cars, one for bikes) preserving paint color, AABB proportions, glass & taillights. 0 = Off. Applies live.", "m",
+            false, 250, 0, 2000, 25, false, false),
+        new ParamDef(81, CAT_ADVANCED, "bike_cull_dist_m",
+            "远景摩托车剔除距离", "非物理摩托车距当前镜头超出此距离时直接完全隐藏，不占用渲染车数名额并省去几乎看不见的远景摩托绘制与开销。0 = 不隐藏，局内实时生效。", "m",
+            "Far Motorbike Cull Distance", "Completely hides non-physical motorbikes beyond this camera distance, freeing visible-car slots and eliminating sub-pixel distant bike draws. 0 = Off. Applies live.", "m",
+            false, 220, 0, 2000, 10, false, false),
         new ParamDef(79, CAT_ADVANCED, "range_ring_player_center",
             "指示圈以玩家车辆为中心", "开启后，调节距离参数时 3D 范围指示球固定以玩家车辆为中心（自由视角高空俯瞰更直观）；关闭则按各参数实际生效基准点显示（自由视角下多数以镜头为中心）", "",
             "Center Range Sphere on Player", "When enabled, 3D distance preview spheres stay centered on the player vehicle even in Free Cam or Cinema Mode; when off, uses each parameter's live reference point (camera-centered in Free Cam)", "",
@@ -557,8 +565,10 @@ public final class EngineConfigSchema {
         if (def.index == 47 && val == 1) return en ? "1 x (Full)" : "1 x (全速)";
         if (def.index == 49) {
             if (val >= 60) return en ? "60 Hz (Def)" : "60 Hz (默认)";
-            return val + " Hz ⚠";
+            return val + " Hz";
         }
+        if (def.index == 80 && val == 0) return en ? "0 m (Off)" : "0 m (关闭)";
+        if (def.index == 81 && val == 0) return en ? "0 m (Always Show)" : "0 m (不隐藏)";
         if ((def.index == 31 || def.index == 33 || def.index == 36) && val == 0) return en ? "Off" : "关闭";
         if (def.index == 60) {
             if (val == 100) return en ? "100% (Def)" : "100% (默认)";

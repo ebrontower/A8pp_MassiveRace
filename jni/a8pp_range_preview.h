@@ -70,6 +70,8 @@ static inline bool is_distance_param(int idx) {
         case 46: // vis_rail_far_m
         case 57: // rail_fade_dist_m
         case 76: // gpu_inst_min_dist_m
+        case 80: // gpu_proxy_dist_m
+        case 81: // bike_cull_dist_m
             return true;
         default:
             return false;
@@ -926,9 +928,27 @@ static int build_spheres_for_param(int param_idx, const FrameContext& fc, Sphere
             out[count++] = make_sphere(pref, w + 17.0f, 1.00f, 0.42f, 0.08f, 0.65f, false);
             break;
         }
-        case 76: { // gpu_inst_min_dist_m (Magenta #E879F9)
+        case 76: { // gpu_inst_min_dist_m (Magenta #E879F9) + companion gpu_proxy_dist_m
             out[count++] = make_sphere(cref, (ec.gpu_inst_min_dist_m > 0) ? (float)ec.gpu_inst_min_dist_m : 2.5f,
                                        0.95f, 0.42f, 1.00f, 1.00f, true);
+            if (ec.gpu_proxy_dist_m > 0 && ec.gpu_proxy_dist_m != ec.gpu_inst_min_dist_m) {
+                out[count++] = make_sphere(cref, (float)ec.gpu_proxy_dist_m,
+                                           0.38f, 0.65f, 0.98f, 0.65f, false);
+            }
+            break;
+        }
+        case 80: { // gpu_proxy_dist_m (Sky Blue #60A5FA) + companion gpu_inst_min_dist_m
+            out[count++] = make_sphere(cref, (ec.gpu_proxy_dist_m > 0) ? (float)ec.gpu_proxy_dist_m : 2.5f,
+                                       0.38f, 0.65f, 0.98f, 1.00f, true);
+            if (ec.gpu_inst_min_dist_m > 0 && ec.gpu_inst_min_dist_m != ec.gpu_proxy_dist_m) {
+                out[count++] = make_sphere(cref, (float)ec.gpu_inst_min_dist_m,
+                                           0.95f, 0.42f, 1.00f, 0.65f, false);
+            }
+            break;
+        }
+        case 81: { // bike_cull_dist_m (Rose #FB7185)
+            out[count++] = make_sphere(cref, (ec.bike_cull_dist_m > 0) ? (float)ec.bike_cull_dist_m : 2.5f,
+                                       0.98f, 0.44f, 0.52f, 1.00f, true);
             break;
         }
         default:

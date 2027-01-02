@@ -1027,7 +1027,7 @@ public final class InGameOverlay {
 
     private static final class PanelActionClick implements View.OnClickListener {
         private final InGameOverlay ov;
-        private final int op; // 1=freeze, 2=freecam, 3=close panel, 4=exit freecam, 5=cinema, 6=restart game
+        private final int op; // 1=freeze, 2=freecam, 3=close panel, 4=exit freecam, 5=cinema, 6=restart game, 7=save config
         PanelActionClick(InGameOverlay ov, int op) { this.ov = ov; this.op = op; }
         @Override public void onClick(View v) {
             if (op == 1) ov.toggleTimeFreezeInternal();
@@ -1036,6 +1036,7 @@ public final class InGameOverlay {
             else if (op == 4) ov.disableFreeCamInternal();
             else if (op == 5) ov.toggleCinemaModeInternal(ov.mVals[71] == 0);
             else if (op == 6) ov.confirmRestartGameInternal();
+            else if (op == 7) ov.saveConfigInternal();
         }
     }
 
@@ -1609,7 +1610,28 @@ public final class InGameOverlay {
         mPanel.addView(sv, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // Pinned bottom bar: Restart Game button
+        // Pinned bottom bar: Save Config (1f) + Restart Game (2.2f), matching companion App layout
+        LinearLayout bottomBar = new LinearLayout(act);
+        bottomBar.setOrientation(LinearLayout.HORIZONTAL);
+        bottomBar.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams bbLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bbLp.topMargin = dp(6);
+
+        TextView saveBtn = new TextView(act);
+        saveBtn.setText(tr("保存配置", "Save"));
+        saveBtn.setGravity(Gravity.CENTER);
+        saveBtn.setTextColor(COL_CYAN);
+        saveBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        saveBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        saveBtn.setBackground(roundRect(COL_SURFACE_ALT, COL_CYAN, 1, 8));
+        saveBtn.setPadding(dp(10), dp(7), dp(10), dp(7));
+        saveBtn.setOnClickListener(new PanelActionClick(this, 7));
+        bottomBar.addView(saveBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        View bottomGap = new View(act);
+        bottomBar.addView(bottomGap, new LinearLayout.LayoutParams(dp(8), 1));
+
         TextView restartBtn = new TextView(act);
         restartBtn.setText(tr("\u26A1 重启游戏", "\u26A1 Restart Game"));
         restartBtn.setGravity(Gravity.CENTER);
@@ -1622,10 +1644,9 @@ public final class InGameOverlay {
         restartBtn.setBackground(restartBg);
         restartBtn.setPadding(dp(10), dp(7), dp(10), dp(7));
         restartBtn.setOnClickListener(new PanelActionClick(this, 6));
-        LinearLayout.LayoutParams rbLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rbLp.topMargin = dp(6);
-        mPanel.addView(restartBtn, rbLp);
+        bottomBar.addView(restartBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2.2f));
+
+        mPanel.addView(bottomBar, bbLp);
 
         updateTabStyles();
         rebuildCategoryRows();
@@ -2176,6 +2197,7 @@ public final class InGameOverlay {
         switch (idx) {
             case 3: case 4: case 5: case 12: case 13: case 14:
             case 18: case 20: case 21: case 39: case 46: case 57: case 76:
+            case 80: case 81:
                 return true;
             default:
                 return false;
@@ -2197,6 +2219,8 @@ public final class InGameOverlay {
             case 21: return 0xFF14B8A6;
             case 39: return 0xFFF59E0B;
             case 76: return 0xFFE879F9;
+            case 80: return 0xFF60A5FA;
+            case 81: return 0xFFFB7185;
             default: return COL_CYAN;
         }
     }
@@ -2252,6 +2276,12 @@ public final class InGameOverlay {
             case 39:
                 compLabel = tr("休眠 ", "Sleep ") + (mVals[39] + 17) + "m"; compCol = 0xFFFB923C;
                 break;
+            case 76:
+                if (mVals.length > 80 && mVals[80] > 0) { compLabel = tr("代理合批 ", "Proxy ") + mVals[80] + "m"; compCol = 0xFF60A5FA; }
+                break;
+            case 80:
+                if (mVals.length > 76 && mVals[76] > 0) { compLabel = tr("实例化 ", "Inst ") + mVals[76] + "m"; compCol = 0xFFE879F9; }
+                break;
             default:
                 break;
         }
@@ -2262,9 +2292,10 @@ public final class InGameOverlay {
             sb.setSpan(new ForegroundColorSpan(compCol), cs, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         boolean lockPlayer = (mVals.length > 79 && mVals[79] != 0);
-        boolean isPlayerCenter = lockPlayer || def.index == 39 || (!mFreeCamActive && def.index != 76);
+        boolean isCamRefParam = (def.index == 76 || def.index == 80 || def.index == 81);
+        boolean isPlayerCenter = lockPlayer || def.index == 39 || (!mFreeCamActive && !isCamRefParam);
         boolean cinemaOn = (mVals.length > 71 && mVals[71] != 0);
-        if (mFreeCamActive || cinemaOn || def.index == 76) {
+        if (mFreeCamActive || cinemaOn || isCamRefParam) {
             sb.append("  ");
             int ts = sb.length();
             sb.append(isPlayerCenter ? tr("[玩家中心]", "[Player]") : tr("[镜头中心]", "[Camera]"));
@@ -2547,6 +2578,37 @@ public final class InGameOverlay {
         }
         dlg.show();
         et.requestFocus();
+    }
+
+    private void saveConfigInternal() {
+        pushValsLive(true);
+        if (mRaceTs > 0L) {
+            RaceTweaksHook.applyOverlayRaceConfig(mRaceRacers, mRaceLaps, mRaceElimMs, mRaceKnockdown, mRaceTraffic);
+        }
+        String updatedPresetName = null;
+        UserPresetStore.UserPreset activeP = findUserPreset(mActivePresetId);
+        if (activeP != null) {
+            System.arraycopy(mVals, 0, activeP.engineVals, 0,
+                Math.min(mVals.length, activeP.engineVals.length));
+            activeP.raceRacers    = mRaceRacers;
+            activeP.raceLaps      = mRaceLaps;
+            activeP.raceElimMs    = mRaceElimMs;
+            activeP.raceKnockdown = mRaceKnockdown;
+            activeP.raceTraffic   = mRaceTraffic;
+            activeP.updatedAt     = System.currentTimeMillis();
+            savePresetsToBridge(true);
+            if (mPanelOpen && mSelectedCat == CAT_PRESETS && mParamsContainer != null) {
+                rebuildCategoryRows();
+            }
+            updatedPresetName = activeP.name;
+        }
+        if (updatedPresetName != null && !updatedPresetName.isEmpty()) {
+            showToast(tr(
+                "配置已保存，并已更新当前预设「" + updatedPresetName + "」",
+                "Settings saved & updated preset \"" + updatedPresetName + "\""));
+        } else {
+            showToast(tr("配置已保存", "Settings saved"));
+        }
     }
 
     private void confirmRestartGameInternal() {

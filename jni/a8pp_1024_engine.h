@@ -264,6 +264,15 @@ struct AiSlot {
     uint8_t  on_magnetic;
     uint8_t  fade_nocoll;  // 1 once tracking distance fade in no-collision state (rail / invincible)
     float    fade_alpha;   // 1.0 = opaque fast path; (0.0, 1.0) = proximity-fading no-collision vehicle
+    uint8_t  is_bike;      // 1 = BikeEntity (0x27e05f8), 0 = CarEntity
+    uint8_t  proxy_ready;  // 1 once proxy_def/paint/gi/add cached for this car
+    uint8_t  proxy_last;   // hysteresis: 1 if routed to proxy super-batch on previous frame
+    uint32_t proxy_vis_ep; // visual_epoch when proxy cache was built
+    uint32_t proxy_paint_ep; // paint_epoch when proxy cache was built
+    void*    proxy_def;    // model->def pointer (key into ProxyModelTable)
+    uint8_t  proxy_paint[4]; // RGB paintColor (UNORM8) + flags
+    uint8_t  proxy_gi[4];    // RGB giAreaColor (UNORM8) + ambientIntensity (UNORM8)
+    uint8_t  proxy_add[4];   // RGB paintAddColor (UNORM8) + falloff/spec hint (UNORM8)
 };
 
 static constexpr int MAX_TRACKED_AI      = 16384;
@@ -396,6 +405,7 @@ static int      g_last_lod1_cnt    = 0;
 static int      g_last_lod2_cnt    = 0;
 static int      g_last_lodlow_cnt  = 0;
 static int      g_last_fade_cnt    = 0;
+static int      g_last_bike_culled = 0;
 static int      g_last_traf_fade_cnt = 0;
 static uint32_t g_fade_sub_cnt     = 0;
 static uint32_t g_fade_draw_cnt    = 0;
@@ -2362,7 +2372,7 @@ static void reset_race_state(bool restart = false) {
     g_in_queue = g_rendered = 0;
     g_queue_active = false;
     g_last_vis_cnt = g_last_far_cnt = g_last_lod1_cnt = g_last_lod2_cnt = g_last_lodlow_cnt = 0;
-    g_last_fade_cnt = g_last_traf_fade_cnt = 0;
+    g_last_fade_cnt = g_last_traf_fade_cnt = g_last_bike_culled = 0;
     g_fade_ref_racer = nullptr;
     g_fade_ref_valid = false;
     g_fade_ref_prev_valid = false;
@@ -2717,6 +2727,7 @@ static int register_racer_only(void* racer, bool is_parked, int ai_idx) {
     auto& a = g_ai[idx];
     memset(&a, 0, sizeof(a));
     a.racer               = racer;
+    a.is_bike             = (*(uintptr_t*)racer == g_base + 0x27e05f8) ? 1 : 0;
     a.dist2               = 1e9f;
     a.ordinal             = (uint16_t)(ai_idx + 1);
     a.wave = (uint16_t)(ai_idx / g_native_grid_spots);
@@ -5056,12 +5067,15 @@ static void select_visible_cohort_for_frame(void* level) {
     // GameLevel::Render 9ed3f8/9ed430 binds level+b0 before the entity
     // queue. EndRace fixed shots can be far from the focused racer.
     // Keep the simulation, fade and LOD reference independent of the slider.
-    if(a8car::collecting && a8car::racerEnabled) {
+    {
         const char* mainCam=*(const char**)((char*)level+0xb0);
         const Vec3f* eye=mainCam?(const Vec3f*)(mainCam+0x20):nullptr;
         if(!eye && has_cam_basis) eye=&cam_pos;
         if(valid_pos(eye)) { g_inst_eye=*eye; g_inst_eye_valid=true; }
     }
+    const float bike_cull_m      = (float)ec.bike_cull_dist_m;
+    const float bike_cull_r2     = bike_cull_m * bike_cull_m;
+    const float bike_cull_hyst_r2 = (bike_cull_m + 5.0f) * (bike_cull_m + 5.0f);
     const Vec3f dref = fc_on ? cam_pos : *fpos;
     const float max_fade_m = g_fade_lead_m + g_fade_cam_back_m + (float)ec.rail_fade_dist_m * g_fade_speed_scale;
     const float fade_r2 = max_fade_m * max_fade_m;
@@ -5079,6 +5093,7 @@ static void select_visible_cohort_for_frame(void* level) {
     auto eval_range = [&](int, int beg, int end) {
         for (int i = beg; i < end; ++i) {
             g_sel_res[i].kind = 0;
+            g_sel_res[i].pad  = 0;
             auto& a = g_ai[i];
             a.rendered = false;
             const bool reenter = !a.visible_this_pass;
@@ -5113,6 +5128,17 @@ static void select_visible_cohort_for_frame(void* level) {
             bool in_f = (!frustum || fn_cull_sphere(frustum, p, 4.5f) != 1);
             a.in_frustum = in_f ? 1 : 0;
             bool phys = racer_is_physical(a.racer);
+            if (ec.bike_cull_dist_m > 0 && a.is_bike && !phys) {
+                const float bd2 = g_inst_eye_valid ? a.inst_dist2 : d2;
+                const float lim_r2 = a.ever_visible ? bike_cull_hyst_r2 : bike_cull_r2;
+                if (bd2 > lim_r2) {
+                    a.ever_visible = 0;
+                    a.fade_alpha   = 1.0f;
+                    a.fade_nocoll  = 0;
+                    g_sel_res[i].pad = 1;
+                    continue;
+                }
+            }
             if (reenter && (!fc_on || d2 < 120.f*120.f)) a.refresh_transform = true;
             if (fc_on) {
                 a.fade_alpha  = 1.0f;
@@ -5423,13 +5449,15 @@ static void select_visible_cohort_for_frame(void* level) {
         }
     }
 
-    int fade_cnt = 0;
+    int fade_cnt = 0, bike_culled = 0;
     for (int i = 0; i < g_ai_count; ++i) {
         if (g_ai[i].selected_for_render && !g_ai[i].visible_this_pass) ++g_last_fc_out;
         if (g_ai[i].selected_for_render && g_ai[i].fade_alpha < 0.995f) ++fade_cnt;
+        if (g_sel_res[i].pad) ++bike_culled;
     }
-    g_last_fade_cnt   = fade_cnt;
-    g_last_vis_cnt    = selected;
+    g_last_fade_cnt    = fade_cnt;
+    g_last_bike_culled = bike_culled;
+    g_last_vis_cnt     = selected;
     g_last_far_cnt    = far_sel;
     g_last_lod1_cnt   = lod1;
     g_last_lod2_cnt   = lod2;
@@ -5534,8 +5562,8 @@ static void log_render_frame(uint64_t now) {
         }
         ENG_DIAG("FreeCamP0: direct=%d culledFar=%d flyingPaused=%d hideHud=%d",
                  (int)g_last_fc_direct,g_last_fc_out,(int)a8hud::suspended,ec.hide_game_hud);
-        ENG_DIAG("Perf1024: realFps=%.1f simHz=%.1f inQueue=%d rendered=%d emaMs=%.1f vis=%d/%d far=%d fade(%d+%d/%u/%u) sec(%d/%d/%d/%d->%d/%d/%d/%d) lod(1=%d,2=%d,low=%d) phys=%d(%dHz) rail=%d parked=%d hidP=%d | frameMs(upd=%.1f[vis=%.1f f8=%.1f e0=%.1f fx=%.1f post=%.1f phys=%.1f bt=%.1f tp=%.1f] visU=%.1f gm=%.1f(gmr=%.1f sc=%.1f ai=%.1f) gl=%.1f[q=%.1f sel=%.1f cr=%.1f tw=%.1f lm=%.1f fl=%.1f(rp=%.1f[rc=%.1f n=%d->%d] fq=%.1f[so=%.1f])] swap=%.1f mt=%d) updT=%u skip=%u ent=%zu traf=%d(p=%d)/%d glF=%u/%u/%u/%u elapsed=%ums maxDt=%u repark=%u spread=%u overload(rail=%u native=%u) infVis(sw=%u df=%u) elimFix(blk=%u cln=%u) sys(rss=%dMB tex=%d mdl=%d mhz=%d)",
-                 fps, sim_hz, g_in_queue, g_rendered, g_ema_frame_ms, g_last_vis_cnt, max_vis, g_last_far_cnt,
+        ENG_DIAG("Perf1024: realFps=%.1f simHz=%.1f inQueue=%d rendered=%d emaMs=%.1f vis=%d/%d far=%d bikeCull=%d fade(%d+%d/%u/%u) sec(%d/%d/%d/%d->%d/%d/%d/%d) lod(1=%d,2=%d,low=%d) phys=%d(%dHz) rail=%d parked=%d hidP=%d | frameMs(upd=%.1f[vis=%.1f f8=%.1f e0=%.1f fx=%.1f post=%.1f phys=%.1f bt=%.1f tp=%.1f] visU=%.1f gm=%.1f(gmr=%.1f sc=%.1f ai=%.1f) gl=%.1f[q=%.1f sel=%.1f cr=%.1f tw=%.1f lm=%.1f fl=%.1f(rp=%.1f[rc=%.1f n=%d->%d] fq=%.1f[so=%.1f])] swap=%.1f mt=%d) updT=%u skip=%u ent=%zu traf=%d(p=%d)/%d glF=%u/%u/%u/%u elapsed=%ums maxDt=%u repark=%u spread=%u overload(rail=%u native=%u) infVis(sw=%u df=%u) elimFix(blk=%u cln=%u) sys(rss=%dMB tex=%d mdl=%d mhz=%d)",
+                 fps, sim_hz, g_in_queue, g_rendered, g_ema_frame_ms, g_last_vis_cnt, max_vis, g_last_far_cnt, g_last_bike_culled,
                  g_last_fade_cnt, g_last_traf_fade_cnt, fade_subs, fade_draws,
                  g_last_sec_cand[0], g_last_sec_cand[1], g_last_sec_cand[2], g_last_sec_cand[3],
                  g_last_sec_sel[0], g_last_sec_sel[1], g_last_sec_sel[2], g_last_sec_sel[3],
@@ -6725,7 +6753,9 @@ static void hook_GameLevelRender(void* level) {
         const auto mode=inst_camera(level);
         const bool want=a8car::racer_request(g_frame_ecfg,mode,g_race_started,
             a8cheat::is_singleplayer_allowed(),g_ai_count);
-        bool capture_cars=a8car::start(want,frame_time,trafficInst,mode,g_frame_ecfg.gpu_inst_min_dist_m);
+        bool capture_cars=a8car::start(want,frame_time,trafficInst,mode,
+                                       g_frame_ecfg.gpu_inst_min_dist_m,
+                                       g_frame_ecfg.gpu_proxy_dist_m);
         a8audit::begin_gt(frame_time,g_frame_ecfg.diag_log_enabled && g_race_started && g_ai_count>0,capture_cars);
         prepare_frame_fade_state();
         g_in_gamelevel_render = true;
@@ -7732,6 +7762,11 @@ static inline bool valid_quat(const Quat4f& q) {
     return isfinite(q.x) && isfinite(q.y) && isfinite(q.z) && isfinite(q.w);
 }
 
+static inline float bike_rider_hide_dist_m(const EngineConfig& ec) {
+    float d = (float)ec.lod2_dist_m;
+    return (d > 80.0f) ? d : 80.0f;
+}
+
 static inline void sync_bike_rider_hierarchy(void* vis) {
     if (!vis || *(uintptr_t*)vis != g_base + OFF_BIKE_VT) return;
     void* rider_mdl = *(void**)((char*)vis + 0x380);
@@ -7836,8 +7871,9 @@ static void apply_rail_tween(void* vis, AiSlot& a) {
 
     Vec3f pos; Quat4f rot;
     rail_pose(a,pos,rot);
+    const float bike_rider_m = bike_rider_hide_dist_m(g_frame_ecfg) + 5.0f;
     const bool keep_bike_bones = (*(uintptr_t*)vis == g_base + OFF_BIKE_VT) &&
-                                 (a.dist2 < 145.0f * 145.0f) &&
+                                 (a.dist2 < bike_rider_m * bike_rider_m) &&
                                  (*(void**)((char*)vis + 0x380) != nullptr);
     RigidWalk walk;
     if (keep_bike_bones || a.target_lod != 5 || !*((uint8_t*)model+0xc4) || !walk.collect(model, root)) {
@@ -7872,7 +7908,8 @@ static void apply_rail_tween(void* vis, AiSlot& a) {
 
 static void sync_lod5_after_xform(void* vis, const AiSlot& a) {
     if (!vis || a.target_lod < 5) return;
-    if (*(uintptr_t*)vis == g_base + OFF_BIKE_VT && a.dist2 < 145.0f * 145.0f &&
+    const float bike_rider_m = bike_rider_hide_dist_m(g_frame_ecfg) + 5.0f;
+    if (*(uintptr_t*)vis == g_base + OFF_BIKE_VT && a.dist2 < bike_rider_m * bike_rider_m &&
         *(void**)((char*)vis + 0x380) != nullptr) return;
     void* model = *(void**)((char*)vis + 0x40);
     if (!model || *((uint8_t*)model + 0xc4) == 0) return;
@@ -8047,11 +8084,15 @@ static void hook_BikeVisRender(void* vis, void* plane) {
             a.vis_cached = vis;
             if (!allow_render(vis, a)) return;
             // Temporarily null rider reflection model (+0x388, avoids per-frame heap alloc + full bone copy!)
-            // and distant skinned rider model (+0x380, >140m where rider is <6px tall).
+            // and distant skinned rider model (+0x380: >=80m for rail bikes, >=105m for physical bikes).
             void* sv_rider_refl = nullptr;
             void* sv_rider_mdl  = nullptr;
             bool hide_refl  = !a.allow_refl;
-            bool hide_rider = (a.dist2 >= 140.0f * 140.0f) && !racer_is_physical(a.racer);
+            const float rider_m = bike_rider_hide_dist_m(g_frame_ecfg);
+            const bool is_phys = racer_is_physical(a.racer);
+            const float phys_rider_m = fmaxf(105.0f, rider_m + 20.0f);
+            bool hide_rider = is_phys ? (a.dist2 >= phys_rider_m * phys_rider_m)
+                                      : (a.dist2 >= rider_m * rider_m);
             if (hide_refl) {
                 sv_rider_refl = *(void**)((char*)vis + 0x388);
                 *(void**)((char*)vis + 0x388) = nullptr;
@@ -8304,13 +8345,15 @@ static void hook_CarVisXform(void* vis, bool flag) {
 struct WheelUpdateCtx { void* ctrl; bool freeze, updated; };
 static thread_local WheelUpdateCtx g_wheel_ctx;
 static void (*orig_VisualUpdate)(void*);
+static void hook_VisualUpdate(void* vis);
 static void (*orig_BikeVisUpdate)(void*);
 static void (*orig_BikeVisUpdatePost)(void*);
 static void (*orig_WheelUpdate)(void*, void*);
 
-// BikeVisualImpl::Update (0x0051C3AC, vt +0x50): calls CarVisualImpl::Update then
-// unconditionally runs rider skeletal animation (0x1BBE744), state machine (0x518618),
-// and pose/lean solver (0x516E70). PostAudit proved 116 bikes burned 2.02ms EVERY frame!
+// BikeVisualImpl::Update (0x0051C3AC, vt +0x50): calls CarVisualImpl::Update (0x4401E8)
+// then unconditionally runs rider skeletal animation (0x1BBE744), state machine (0x518618),
+// and pose/lean solver (0x516E70). When the rider is hidden (distant/instanced/proxied bikes),
+// run CarVisualImpl::Update directly and skip all 3 rider animation/IK calls!
 static void hook_BikeVisUpdate(void* vis) {
     if (is_large_race() && vis) {
         void* racer = *(void**)((char*)vis + 0x1c8);
@@ -8319,10 +8362,21 @@ static void hook_BikeVisUpdate(void* vis) {
             auto& a = g_ai[idx];
             if (a.tier == SimTier::Parked || a.tier == SimTier::Finished) return;
             if (!a.selected_for_render && a.wheels_inited) return;
-            if (a.selected_for_render && a.wheels_inited && !racer_is_physical(a.racer)) {
+            const bool is_phys = racer_is_physical(a.racer);
+            const float rider_m = bike_rider_hide_dist_m(g_frame_ecfg);
+            if (a.selected_for_render && a.wheels_inited && !is_phys) {
                 uint32_t vdiv = visible_rail_div(a, g_frame_ecfg);
                 if (a.dist2 >= 60.0f * 60.0f && vdiv < 4u) vdiv = 4u;
                 if (vdiv > 1u && !a.rail_stepped && ((g_sim_tick + a.ordinal) % vdiv) != 0) return;
+            }
+            const float phys_rider_m = fmaxf(105.0f, rider_m + 20.0f);
+            const bool rider_hidden = a.wheels_inited && (
+                a.instanced_last || a.proxy_last ||
+                (is_phys ? (a.dist2 >= phys_rider_m * phys_rider_m)
+                         : (a.dist2 >= rider_m * rider_m)));
+            if (rider_hidden && orig_VisualUpdate) {
+                hook_VisualUpdate(vis);
+                return;
             }
             orig_BikeVisUpdate(vis);
             a.wheels_inited = true; // Ensure rider & bike initialize seated pose once, then can sleep when hidden
