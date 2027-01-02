@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">A8++_MassiveRace</string>
-    <string name="xposed_description">A8++ MassiveRace v3.1.0：支持万人同屏真 3D（汽车/摩托/路人车 GPU 实例化）、3D 范围指示球、80 项双语调参与局内悬浮窗</string>
+    <string name="xposed_description">A8++ MassiveRace v3.1.1：支持万人同屏真 3D（汽车/摩托/路人车 GPU 实例化）、3D 范围指示球、80 项双语调参与局内悬浮窗</string>
 </resources>

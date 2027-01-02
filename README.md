@@ -1,6 +1,6 @@
 # A8++ MassiveRace
 
-**v3.1.0 — 10,000+ Cars & Bikes On-Screen, Real-Time 3D Range-Sphere Preview & Anti-Auto-Pause!**
+**v3.1.1 — 10,000+ Cars & Bikes On-Screen, Real-Time 3D Range-Sphere Preview & Anti-Auto-Pause!**
 
 An open-source LSPosed native tuning & massive-race engine module for **Asphalt 8++ v4.0.0** (`com.gameloft.asphalt8plusplus`, ARM64 / `arm64-v8a`), scaling the engine from 8 racers up to **10,000+ racers (up to 16,384 tracked AI + 4,096 live traffic cars)** with an independent **GLES 3.1 GPU Instancing renderer**, full-resolution track & vehicle visuals (`texLod = 0`), custom Quick Race overrides, dynamic multi-digit HUD ranks, live 3D distance-range preview spheres, and a bilingual (EN / 简体中文) tuning GUI & in-game floating overlay.
 
@@ -12,7 +12,11 @@ An open-source LSPosed native tuning & massive-race engine module for **Asphalt 
 
 ---
 
-## What's New in v3.1.0
+## What's New in v3.1.1
+
+- **In-Game System Back Key Pause Fix**: Removed the misidentified `GS_InGame` `OnBackKey` vtable hooks (`0x02800b40` / `0x0280b170`) that were suppressing manual Back-key pausing during a race, while keeping OS auto-pause suppression (`GameApp::OnSuspend`) fully intact.
+
+## Highlights from v3.1.0
 
 - **Real-Time 3D Range-Sphere Preview (`jni/a8pp_range_preview.h`)**
   - Dragging or editing any of the **13 distance sliders** in the in-game floating overlay now renders a real-time **GLES 3.0 3D holographic sphere** (and 3D forward-corridor capsule at high speeds) directly inside the 3D race scene, with world-level depth occlusion (`GL_LEQUAL`), paired hysteresis reference spheres, an always-visible exact-center player beacon, and a live color-coded legend pill.
@@ -91,7 +95,7 @@ Note: Java bytecode is compiled with `d8 --no-desugaring --min-api 21`, so avoid
 
 # A8++ MassiveRace（中文说明）
 
-**v3.1.0 —— 万人汽车/摩托同屏、悬浮窗实时 3D 范围指示球 & 防系统自动暂停！**
+**v3.1.1 —— 万人汽车/摩托同屏、悬浮窗实时 3D 范围指示球 & 防系统自动暂停！**
 
 面向 **Asphalt 8++ v4.0.0**（`com.gameloft.asphalt8plusplus`，ARM64）开源的 LSPosed 原生引擎优化与超大规模赛事控制台模块，将原生 8 车引擎深度扩展至 **10,000+ 人同屏（最高支持 16,384 辆参赛车 + 4,096 辆在场路人车）**，内置独立 **GLES 3.1 GPU 实例化渲染器**、完整保留原版 281+ 全车型与全分辨率贴图（`texLod = 0`）、无限制快速比赛参数修改、动态多位数头顶名次标、局内 3D 距离指示球，以及中英双语图形控制台与局内实时悬浮窗。
 
@@ -100,6 +104,10 @@ Note: Java bytecode is compiled with `d8 --no-desugaring --min-api 21`, so avoid
 > - **当前版本需要 Root + LSPosed 环境**。请勿在 Issue / 评论区询问如何 Root，作者不负责解决 Root 问题。
 > - **无 Root 版本正在开发中。**
 > - 欢迎社区开发者 **Fork 本仓库源码** 自行开发无 Root 版本（如适配 LSPatch、`ContentProvider` 配置通道或直装注入版）以及添加更多新功能，欢迎提交 Pull Request！
+
+## v3.1.1 修复更新
+
+- **修复局内系统返回键无法暂停**：移除了误挂到 `GS_InGame` 返回键处理槽位（`0x02800b40` / `0x0280b170`）的钩子，恢复局内按系统返回键手动暂停功能，同时完整保留 `GameApp::OnSuspend` 屏蔽录屏/下拉通知栏等系统自动暂停的能力。
 
 ## v3.1.0 核心更新
 

@@ -1386,7 +1386,7 @@ public final class MainActivity extends Activity {
         addHSpacer(titleRow, 6);
 
         TextView tvVer = new TextView(this);
-        tvVer.setText(tr("v3.1.0 控制台", "v3.1.0 Panel"));
+        tvVer.setText(tr("v3.1.1 控制台", "v3.1.1 Panel"));
         tvVer.setTextColor(COL_CYAN);
         tvVer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         tvVer.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
